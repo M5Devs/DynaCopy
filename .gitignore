@@ -1,0 +1,25 @@
+# Build output
+/build/
+/build-*/
+/cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.dSYM/
+compile_commands.json
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
+
+# Agent working memory / scratch
+.openhands/
+.agent_tmp/
