@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.5.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -299,6 +299,10 @@ if(DYNACOPY_BUILD_INTEGRATION)
     endif()
 endif()
 install(DIRECTORY include/dynacopy DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES LICENSE README.md
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${PROJECT_NAME})
+install(FILES benchmarks/run_benchmarks.py
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${PROJECT_NAME}/benchmarks)
 
 if(DYNACOPY_BUILD_TESTS)
     enable_testing()
@@ -355,3 +359,81 @@ if(DYNACOPY_BUILD_TESTS)
     )
     set_tests_properties(cli_smoke PROPERTIES TIMEOUT 120)
 endif()
+
+# ---------------------------------------------------------------------------
+# Release packaging
+# ---------------------------------------------------------------------------
+set(CPACK_PACKAGE_NAME "DynaCopy")
+set(CPACK_PACKAGE_VENDOR "DynaCopy contributors")
+set(CPACK_PACKAGE_CONTACT "DynaCopy contributors <dynacopy@users.noreply.github.com>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Native C++17 cross-platform file copier and Robocopy alternative")
+set(CPACK_PACKAGE_DESCRIPTION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "DynaCopy")
+set(CPACK_PROJECT_CONFIG_FILE
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CPackProjectConfig.cmake")
+set(CPACK_PACKAGE_FILE_NAME
+    "dynacopy-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_PACKAGE_EXECUTABLES "dynacopy" "DynaCopy CLI")
+if(DYNACOPY_BUILD_GUI)
+    list(APPEND CPACK_PACKAGE_EXECUTABLES "dynacopy-gui" "DynaCopy")
+    set(CPACK_CREATE_DESKTOP_LINKS "dynacopy-gui")
+endif()
+if(DYNACOPY_BUILD_INTEGRATION)
+    list(APPEND CPACK_PACKAGE_EXECUTABLES
+        "dynacopy-integrate" "DynaCopy Integration")
+endif()
+set(CPACK_STRIP_FILES TRUE)
+
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP;NSIS")
+    set(CPACK_PACKAGING_INSTALL_PREFIX "")
+    set(CPACK_NSIS_DISPLAY_NAME "DynaCopy")
+    set(CPACK_NSIS_PACKAGE_NAME "DynaCopy")
+    set(CPACK_NSIS_MODIFY_PATH ON)
+    set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+    set(CPACK_NSIS_MENU_LINKS
+        "bin/dynacopy.exe" "DynaCopy CLI"
+        "share/doc/DynaCopy/README.md" "README"
+    )
+    if(DYNACOPY_BUILD_GUI)
+        list(APPEND CPACK_NSIS_MENU_LINKS
+            "bin/dynacopy-gui.exe" "DynaCopy")
+        set(CPACK_NSIS_MUI_FINISHPAGE_RUN "bin/dynacopy-gui.exe")
+    endif()
+    if(DYNACOPY_BUILD_INTEGRATION)
+        list(APPEND CPACK_NSIS_MENU_LINKS
+            "bin/dynacopy-integrate.exe" "DynaCopy Integration")
+    endif()
+elseif(APPLE)
+    set(CPACK_GENERATOR "TGZ")
+    set(CPACK_PACKAGING_INSTALL_PREFIX "/usr/local")
+else()
+    set(CPACK_GENERATOR "TGZ;DEB")
+    set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+    set(CPACK_DEBIAN_PACKAGE_MAINTAINER
+        "DynaCopy contributors <dynacopy@users.noreply.github.com>")
+    set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
+    set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/M5Devs/DynaCopy")
+    find_program(DYNACOPY_FILE_TOOL file)
+    find_program(DYNACOPY_DPKG_SHLIBDEPS dpkg-shlibdeps)
+    if(DYNACOPY_FILE_TOOL AND DYNACOPY_DPKG_SHLIBDEPS)
+        set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+    else()
+        set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
+        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libstdc++6")
+        if(DYNACOPY_BUILD_GUI)
+            set(CPACK_DEBIAN_PACKAGE_DEPENDS
+                "${CPACK_DEBIAN_PACKAGE_DEPENDS}, libsdl2-2.0-0, libopengl0")
+        endif()
+    endif()
+    set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+    set(CPACK_DEBIAN_PACKAGE_DESCRIPTION
+        "DynaCopy is a native C++17 cross-platform file copier with a parallel engine, xxHash64 verification, GUI, and file-manager integration.")
+endif()
+
+include(CPack)
