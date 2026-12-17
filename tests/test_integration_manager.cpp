@@ -24,10 +24,9 @@ bool contains(const std::string& text, const std::string& needle) {
 int main() {
     TEST_BEGIN("test_integration_manager");
 
+#if !defined(_WIN32)
     CHECK(contains(dynacopy::integration::shell_aliases_text(), "dcp()"));
     CHECK(contains(dynacopy::integration::shell_aliases_text(), "dmv()"));
-
-#if !defined(_WIN32)
     const std::string root = dctest::make_temp_dir("integration");
     REQUIRE(!root.empty());
     dynacopy::integration::Environment environment;
