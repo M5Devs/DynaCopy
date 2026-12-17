@@ -24,3 +24,7 @@ imgui.ini
 # Agent working memory / scratch
 .openhands/
 .agent_tmp/
+
+# Python cache
+__pycache__/
+*.pyc

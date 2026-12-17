@@ -1,0 +1,192 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v0.6.0"
+        required: true
+        default: "v0.6.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows / MSVC static release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -A x64
+          -DDYNACOPY_STATIC_RUNTIME=ON
+          -DDYNACOPY_WERROR=ON
+          -DDYNACOPY_BUILD_GUI=ON
+          -DDYNACOPY_BUILD_INTEGRATION=ON
+          -DDYNACOPY_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package ZIP and NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location build
+          cpack -C Release -G ZIP
+          cpack -C Release -G NSIS
+          Pop-Location
+          Copy-Item build\*.zip dist\
+          Copy-Item build\*.exe dist\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynacopy-windows
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux / GCC static runtime release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libsdl2-dev libgl1-mesa-dev \
+            dpkg-dev file
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DDYNACOPY_STATIC_RUNTIME=ON
+          -DDYNACOPY_WERROR=ON
+          -DDYNACOPY_BUILD_GUI=ON
+          -DDYNACOPY_BUILD_INTEGRATION=ON
+          -DDYNACOPY_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package TGZ and DEB
+        run: |
+          mkdir -p dist
+          (cd build && cpack -G TGZ && cpack -G DEB)
+          cp build/*.tar.gz build/*.deb dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynacopy-linux
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS / AppleClang release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install SDL2
+        run: brew install sdl2
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$(brew --prefix sdl2)"
+          -DDYNACOPY_STATIC_RUNTIME=OFF
+          -DDYNACOPY_WERROR=ON
+          -DDYNACOPY_BUILD_GUI=ON
+          -DDYNACOPY_BUILD_INTEGRATION=ON
+          -DDYNACOPY_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package TGZ
+        run: |
+          mkdir -p dist
+          (cd build && cpack -G TGZ)
+          cp build/*.tar.gz dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynacopy-macos
+          path: dist/*
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256 checksums
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynacopy-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: checksums
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Create or update GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: DynaCopy ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

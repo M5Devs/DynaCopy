@@ -165,7 +165,8 @@ public:
         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 
         window_ = SDL_CreateWindow(
-            "DynaCopy", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1120, 820,
+            "DynaCopy " DYNACOPY_VERSION_STRING, SDL_WINDOWPOS_CENTERED,
+            SDL_WINDOWPOS_CENTERED, 1120, 820,
             SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (window_ == nullptr) {
             std::fprintf(stderr, "dynacopy-gui: SDL_CreateWindow failed: %s\n",
