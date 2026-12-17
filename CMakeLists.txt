@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.4.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ option(DYNACOPY_STATIC_RUNTIME "Link the C/C++ runtime statically for portabilit
 option(DYNACOPY_BUILD_TESTS "Build the test suite" ON)
 option(DYNACOPY_BUILD_GUI "Build the optional SDL2/Dear ImGui GUI" ON)
 option(DYNACOPY_GUI_FETCH_DEPS "Fetch SDL2/ImGui when system packages are unavailable" ON)
+option(DYNACOPY_BUILD_INTEGRATION "Build shell integration tools and Windows COM DLL" ON)
 option(DYNACOPY_WERROR "Treat compiler warnings as errors" OFF)
 
 if(DYNACOPY_STATIC_RUNTIME)
@@ -27,6 +28,7 @@ endif()
 function(dynacopy_apply_warnings target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive-)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         if(DYNACOPY_WERROR)
             target_compile_options(${target} PRIVATE /WX)
         endif()
@@ -77,6 +79,82 @@ target_include_directories(dynacopy_gui_model PUBLIC
     $<INSTALL_INTERFACE:include>
 )
 dynacopy_apply_warnings(dynacopy_gui_model)
+
+if(DYNACOPY_BUILD_INTEGRATION)
+    set(DYNACOPY_INTEGRATION_PLATFORM_SOURCES
+        src/integration/clipboard_parse.cpp
+        src/integration/launcher.cpp
+    )
+    if(WIN32)
+        list(APPEND DYNACOPY_INTEGRATION_PLATFORM_SOURCES
+            src/integration/win32/integration_win32.cpp
+            src/integration/win32/clipboard_win32.cpp
+        )
+    else()
+        list(APPEND DYNACOPY_INTEGRATION_PLATFORM_SOURCES
+            src/integration/posix/integration_posix.cpp
+            src/integration/posix/clipboard_posix.cpp
+        )
+    endif()
+
+    add_library(dynacopy_integration STATIC ${DYNACOPY_INTEGRATION_PLATFORM_SOURCES})
+    target_link_libraries(dynacopy_integration PUBLIC dynacopy)
+    target_include_directories(dynacopy_integration PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/integration
+    )
+    dynacopy_apply_warnings(dynacopy_integration)
+
+    if(WIN32)
+        target_link_libraries(dynacopy_integration PUBLIC
+            advapi32 shell32 shlwapi ole32 oleaut32 user32 uuid)
+    endif()
+
+    add_executable(dynacopy_integrate src/integration/main.cpp)
+    set_target_properties(dynacopy_integrate PROPERTIES OUTPUT_NAME dynacopy-integrate)
+    target_link_libraries(dynacopy_integrate PRIVATE dynacopy_integration)
+    dynacopy_apply_warnings(dynacopy_integrate)
+
+    add_executable(dynacopy_paste src/integration/paste_main.cpp)
+    set_target_properties(dynacopy_paste PROPERTIES OUTPUT_NAME dynacopy-paste)
+    target_link_libraries(dynacopy_paste PRIVATE dynacopy_integration)
+    dynacopy_apply_warnings(dynacopy_paste)
+
+    add_executable(dynacopy_paste_active src/integration/paste_main.cpp)
+    set_target_properties(dynacopy_paste_active PROPERTIES
+        OUTPUT_NAME dynacopy-paste-active)
+    target_link_libraries(dynacopy_paste_active PRIVATE dynacopy_integration)
+    dynacopy_apply_warnings(dynacopy_paste_active)
+
+    if(WIN32)
+        add_executable(dynacopy_agent src/integration/win32/agent_win32.cpp)
+        target_link_libraries(dynacopy_agent PRIVATE dynacopy_integration
+            shell32 shlwapi ole32 oleaut32 user32 advapi32 uuid)
+    else()
+        add_executable(dynacopy_agent src/integration/posix/agent_posix.cpp)
+        target_link_libraries(dynacopy_agent PRIVATE dynacopy_integration)
+    endif()
+    set_target_properties(dynacopy_agent PROPERTIES OUTPUT_NAME dynacopy-agent)
+    dynacopy_apply_warnings(dynacopy_agent)
+
+    if(WIN32)
+        add_library(dynacopy_shell SHARED
+            src/integration/win32/shell_extension.cpp
+            src/integration/win32/clipboard_win32.cpp
+            src/integration/clipboard_parse.cpp
+        )
+        target_include_directories(dynacopy_shell PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_definitions(dynacopy_shell PRIVATE
+            _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(dynacopy_shell PRIVATE
+            advapi32 ole32 oleaut32 shell32 shlwapi user32 uuid)
+        set_target_properties(dynacopy_shell PROPERTIES PREFIX "")
+        dynacopy_apply_warnings(dynacopy_shell)
+    endif()
+endif()
 
 add_executable(dynacopy_cli src/cli/main.cpp)
 set_target_properties(dynacopy_cli PROPERTIES OUTPUT_NAME dynacopy)
@@ -206,6 +284,20 @@ if(DYNACOPY_BUILD_GUI)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()
+if(DYNACOPY_BUILD_INTEGRATION)
+    install(TARGETS dynacopy_integration dynacopy_integrate dynacopy_paste
+        dynacopy_paste_active dynacopy_agent
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+    if(WIN32)
+        install(TARGETS dynacopy_shell
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+    endif()
+endif()
 install(DIRECTORY include/dynacopy DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(DYNACOPY_BUILD_TESTS)
@@ -223,6 +315,7 @@ if(DYNACOPY_BUILD_TESTS)
         test_filters
         test_modes
         test_view_model
+        test_batch
     )
     foreach(test_name IN LISTS DYNACOPY_TESTS)
         add_executable(dynacopy_${test_name} tests/${test_name}.cpp)
@@ -233,6 +326,26 @@ if(DYNACOPY_BUILD_TESTS)
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 240)
     endforeach()
     target_link_libraries(dynacopy_test_view_model PRIVATE dynacopy_gui_model)
+    target_link_libraries(dynacopy_test_batch PRIVATE dynacopy_gui_model)
+    if(DYNACOPY_BUILD_INTEGRATION)
+        add_executable(dynacopy_test_clipboard tests/test_clipboard.cpp)
+        target_link_libraries(dynacopy_test_clipboard PRIVATE dynacopy_integration)
+        target_include_directories(dynacopy_test_clipboard
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        dynacopy_apply_warnings(dynacopy_test_clipboard)
+        add_test(NAME test_clipboard COMMAND dynacopy_test_clipboard)
+        set_tests_properties(test_clipboard PROPERTIES TIMEOUT 120)
+        add_executable(dynacopy_test_integration_manager
+            tests/test_integration_manager.cpp)
+        target_link_libraries(dynacopy_test_integration_manager
+            PRIVATE dynacopy_integration)
+        target_include_directories(dynacopy_test_integration_manager
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        dynacopy_apply_warnings(dynacopy_test_integration_manager)
+        add_test(NAME test_integration_manager
+            COMMAND dynacopy_test_integration_manager)
+        set_tests_properties(test_integration_manager PROPERTIES TIMEOUT 120)
+    endif()
 
     add_test(NAME cli_smoke
         COMMAND ${CMAKE_COMMAND}

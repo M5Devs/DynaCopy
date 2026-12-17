@@ -8,18 +8,20 @@
 #define DYNACOPY_DYNACOPY_H
 
 #include "dynacopy/buffer_pool.h"
+#include "dynacopy/clipboard.h"
 #include "dynacopy/coordinator.h"
 #include "dynacopy/filter.h"
 #include "dynacopy/gui_model.h"
 #include "dynacopy/hash.h"
+#include "dynacopy/integration.h"
 #include "dynacopy/platform.h"
 #include "dynacopy/retry.h"
 #include "dynacopy/thread_pool.h"
 #include "dynacopy/types.h"
 
 #define DYNACOPY_VERSION_MAJOR 0
-#define DYNACOPY_VERSION_MINOR 4
+#define DYNACOPY_VERSION_MINOR 5
 #define DYNACOPY_VERSION_PATCH 0
-#define DYNACOPY_VERSION_STRING "0.4.0"
+#define DYNACOPY_VERSION_STRING "0.5.0"
 
 #endif  // DYNACOPY_DYNACOPY_H

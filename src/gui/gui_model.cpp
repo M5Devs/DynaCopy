@@ -49,7 +49,94 @@ std::vector<std::string> split_patterns(const std::string& text) {
     return patterns;
 }
 
+std::vector<std::string> effective_sources(const GuiSettings& settings) {
+    std::vector<std::string> sources;
+    sources.reserve(settings.sources.size() + 1);
+    if (!settings.source.empty()) {
+        sources.push_back(settings.source);
+    }
+    for (const std::string& source : settings.sources) {
+        if (!source.empty() &&
+            std::find(sources.begin(), sources.end(), source) == sources.end()) {
+            sources.push_back(source);
+        }
+    }
+    return sources;
+}
+
 }  // namespace
+
+GuiLaunchOptions parse_launch_args(const std::vector<std::string>& args) {
+    GuiLaunchOptions result;
+    bool positional_only = false;
+    auto is_option = [](const std::string& value) {
+        return value.size() >= 2 && value[0] == '-' && value[1] == '-';
+    };
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (positional_only) {
+            result.sources.push_back(arg);
+            continue;
+        }
+        if (arg == "--") {
+            positional_only = true;
+        } else if (arg == "--help" || arg == "-h") {
+            result.help = true;
+        } else if (arg == "--version" || arg == "-V") {
+            result.version = true;
+        } else if (arg == "--auto-start") {
+            result.auto_start = true;
+        } else if (arg == "--mode") {
+            if (i + 1 >= args.size()) {
+                result.error = "--mode requires copy, move, sync, or mirror";
+                break;
+            }
+            const std::string& value = args[++i];
+            if (value == "copy") {
+                result.mode = TransferMode::Copy;
+            } else if (value == "move") {
+                result.mode = TransferMode::Move;
+            } else if (value == "sync" || value == "update") {
+                result.mode = TransferMode::Sync;
+            } else if (value == "mirror") {
+                result.mode = TransferMode::Mirror;
+            } else {
+                result.error = "invalid --mode value: " + value;
+                break;
+            }
+        } else if (arg == "--dst") {
+            if (i + 1 >= args.size()) {
+                result.error = "--dst requires a destination directory";
+                break;
+            }
+            result.destination = args[++i];
+        } else if (arg == "--src") {
+            if (i + 1 >= args.size() || is_option(args[i + 1])) {
+                result.error = "--src requires at least one source path";
+                break;
+            }
+            while (i + 1 < args.size() && !is_option(args[i + 1])) {
+                result.sources.push_back(args[++i]);
+            }
+        } else if (is_option(arg)) {
+            result.error = "unknown option: " + arg;
+            break;
+        } else {
+            result.sources.push_back(arg);
+        }
+    }
+    return result;
+}
+
+GuiLaunchOptions parse_launch_args(int argc, const char* const* argv) {
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr) {
+            args.emplace_back(argv[i]);
+        }
+    }
+    return parse_launch_args(args);
+}
 
 void TransferViewModel::begin() {
     state_ = CopyState::Running;
@@ -201,7 +288,7 @@ double TransferViewModel::progress_fraction() const {
 }
 
 bool TransferViewModel::can_start() const {
-    return !is_active() && !settings_.source.empty() &&
+    return !is_active() && !effective_sources(settings_).empty() &&
            !settings_.destination.empty();
 }
 
@@ -316,7 +403,8 @@ bool GuiController::start() {
         return false;
     }
 
-    const std::string source = view_.settings().source;
+    const bool batch_mode = !view_.settings().sources.empty();
+    const std::vector<std::string> sources = effective_sources(view_.settings());
     const std::string destination = view_.settings().destination;
     CopyOptions options = view_.to_copy_options();
     options.event_callback = [this](const CopyEvent& event) {
@@ -333,18 +421,23 @@ bool GuiController::start() {
     view_.begin();
     view_.add_log(LogLevel::Info,
                   std::string("Starting ") + to_string(view_.settings().mode) +
-                      " from " + source + " to " + destination);
+                      " from " + std::to_string(sources.size()) + " source(s) to " +
+                      destination);
     result_ok_ = false;
     {
         std::lock_guard<std::mutex> lock(result_mutex_);
         result_stats_ = CopyStats{};
     }
     worker_done_.store(false);
-    worker_ = std::thread([this, source, destination] {
+    worker_ = std::thread([this, sources, destination, batch_mode] {
         CopyStats stats;
         bool ok = false;
         try {
-            ok = coordinator_->copy_tree(source, destination, stats);
+            if (batch_mode) {
+                ok = coordinator_->copy_paths(sources, destination, stats);
+            } else {
+                ok = coordinator_->copy_tree(sources.front(), destination, stats);
+            }
         } catch (const std::exception& error) {
             stats.errors.push_back(std::string("unexpected exception: ") + error.what());
         } catch (...) {
@@ -364,7 +457,16 @@ void GuiController::update() {
     if (!coordinator_) {
         return;
     }
-    const ProgressSnapshot snapshot = coordinator_->progress();
+    ProgressSnapshot snapshot = coordinator_->progress();
+    // The coordinator publishes its terminal state just before copy_tree()
+    // returns. Do not expose it to the view until the worker has stored the
+    // final stats, otherwise a poller can observe Completed with zero counts.
+    const bool terminal = snapshot.state == CopyState::Completed ||
+                          snapshot.state == CopyState::Failed ||
+                          snapshot.state == CopyState::Cancelled;
+    if (!worker_done_.load() && terminal) {
+        snapshot.state = CopyState::Running;
+    }
     view_.apply_progress(snapshot, now_seconds());
     drain_events();
     if (!worker_done_.load()) {

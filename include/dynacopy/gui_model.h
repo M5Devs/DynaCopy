@@ -57,6 +57,8 @@ struct SpeedSample {
 
 /// Editable GUI settings. The controller converts these to CopyOptions.
 struct GuiSettings {
+    /// Single-source compatibility field. When non-empty it is used as the
+    /// first source unless sources already contains it.
     std::string source;
     std::string destination;
     TransferMode mode = TransferMode::Copy;
@@ -70,7 +72,26 @@ struct GuiSettings {
     SymlinkPolicy symlinks = default_symlink_policy();
     std::string excludes;  ///< Newline/comma/semicolon separated globs.
     std::string includes;
+    /// Opt-in clipboard interceptor preference (installed by dynacopy-integrate).
+    bool intercept_paste = false;
+    /// Multi-selection source list; file-manager batch launches populate this.
+    std::vector<std::string> sources;
 };
+
+/// Parsed command line for `dynacopy-gui`. The parser is headless and covered
+/// by tests so shell integrations and GUI launches share one grammar.
+struct GuiLaunchOptions {
+    std::vector<std::string> sources;
+    std::string destination;
+    TransferMode mode = TransferMode::Copy;
+    bool auto_start = false;
+    bool help = false;
+    bool version = false;
+    std::string error;
+};
+
+GuiLaunchOptions parse_launch_args(const std::vector<std::string>& args);
+GuiLaunchOptions parse_launch_args(int argc, const char* const* argv);
 
 /// Pure presentation/state model. It owns no rendering code and is safe to
 /// unit-test without a display.

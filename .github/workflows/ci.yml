@@ -62,8 +62,13 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Verify GUI binary
-        run: test -x build/dynacopy-gui
+      - name: Verify binaries
+        run: |
+          test -x build/dynacopy-gui
+          test -x build/dynacopy-integrate
+          test -x build/dynacopy-paste
+          test -x build/dynacopy-agent
+          build/dynacopy-integrate --version
 
       - name: Test
         env:
@@ -83,11 +88,20 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Verify GUI binary
+      - name: Verify binaries
         shell: pwsh
         run: |
-          if (!(Test-Path build\Release\dynacopy-gui.exe)) {
-            throw "dynacopy-gui.exe was not built"
+          $required = @(
+            "dynacopy-gui.exe",
+            "dynacopy-integrate.exe",
+            "dynacopy-paste.exe",
+            "dynacopy-agent.exe",
+            "dynacopy_shell.dll"
+          )
+          foreach ($name in $required) {
+            if (!(Test-Path (Join-Path "build\Release" $name))) {
+              throw "$name was not built"
+            }
           }
 
       - name: Test
@@ -113,8 +127,12 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Verify GUI binary
-        run: test -x build/dynacopy-gui
+      - name: Verify binaries
+        run: |
+          test -x build/dynacopy-gui
+          test -x build/dynacopy-integrate
+          test -x build/dynacopy-paste
+          test -x build/dynacopy-agent
 
       - name: Test
         run: ctest --test-dir build --output-on-failure

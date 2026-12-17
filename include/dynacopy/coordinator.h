@@ -181,8 +181,22 @@ public:
                    const std::string& destination,
                    CopyStats& stats);
 
+    /// Copies or moves a batch of sources into @p destination, preserving each
+    /// source's top-level name (the file-manager multi-selection pattern).
+    /// Directory sources are copied as destination/<source-name>; regular-file
+    /// and symlink sources are copied as destination/<source-name>. Statistics
+    /// are aggregated across the whole batch.
+    bool copy_paths(const std::vector<std::string>& sources,
+                    const std::string& destination,
+                    CopyStats& stats);
+
 private:
     struct Control;
+
+    bool copy_single_file(const std::string& source,
+                          const std::string& destination,
+                          const DirEntry& source_info,
+                          CopyStats& stats);
 
     CopyOptions options_;
     std::unique_ptr<Control> control_;

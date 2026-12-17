@@ -25,7 +25,60 @@
 namespace {
 
 constexpr std::size_t kPathBuffer = 4096;
+constexpr std::size_t kSourceBuffer = 16384;
 constexpr std::size_t kPatternBuffer = 4096;
+
+std::vector<std::string> split_source_lines(const char* text) {
+    std::vector<std::string> out;
+    if (text == nullptr) {
+        return out;
+    }
+    std::string current;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p == '\n' || *p == '\r') {
+            std::size_t begin = 0;
+            while (begin < current.size() &&
+                   (current[begin] == ' ' || current[begin] == '\t')) {
+                ++begin;
+            }
+            std::size_t end = current.size();
+            while (end > begin &&
+                   (current[end - 1] == ' ' || current[end - 1] == '\t')) {
+                --end;
+            }
+            if (end > begin) {
+                out.push_back(current.substr(begin, end - begin));
+            }
+            current.clear();
+        } else {
+            current.push_back(*p);
+        }
+    }
+    std::size_t begin = 0;
+    while (begin < current.size() &&
+           (current[begin] == ' ' || current[begin] == '\t')) {
+        ++begin;
+    }
+    std::size_t end = current.size();
+    while (end > begin && (current[end - 1] == ' ' || current[end - 1] == '\t')) {
+        --end;
+    }
+    if (end > begin) {
+        out.push_back(current.substr(begin, end - begin));
+    }
+    return out;
+}
+
+std::string join_source_lines(const std::vector<std::string>& sources) {
+    std::string out;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (i != 0) {
+            out.push_back('\n');
+        }
+        out += sources[i];
+    }
+    return out;
+}
 
 struct DropZone {
     ImVec2 min;
@@ -58,14 +111,47 @@ public:
     ~GuiApp() { shutdown(); }
 
     bool initialize(int argc, char** argv) {
-        if (argc > 1) {
-            set_buffer(source_buffer_, kPathBuffer, argv[1]);
-            controller_.view_model().settings().source = argv[1];
+        const dynacopy::GuiLaunchOptions launch =
+            dynacopy::parse_launch_args(argc, argv);
+        if (!launch.error.empty()) {
+            std::fprintf(stderr, "dynacopy-gui: %s\n", launch.error.c_str());
+            return false;
         }
-        if (argc > 2) {
-            set_buffer(destination_buffer_, kPathBuffer, argv[2]);
-            controller_.view_model().settings().destination = argv[2];
+        bool explicit_destination = false;
+        bool explicit_sources = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--dst") == 0) {
+                explicit_destination = true;
+            } else if (std::strcmp(argv[i], "--src") == 0) {
+                explicit_sources = true;
+            }
         }
+        std::vector<std::string> sources = launch.sources;
+        std::string destination = launch.destination;
+        bool legacy_positional = false;
+        // Preserve the pre-M5 `dynacopy-gui <source> <destination>` form.
+        if (!explicit_destination && !explicit_sources && sources.size() == 2) {
+            destination = sources[1];
+            sources.resize(1);
+            legacy_positional = true;
+        }
+        if (!sources.empty()) {
+            if (legacy_positional) {
+                controller_.view_model().settings().source = sources.front();
+            } else {
+                controller_.view_model().settings().sources = sources;
+                controller_.view_model().settings().source = sources.front();
+            }
+            const std::string joined = join_source_lines(sources);
+            set_buffer(source_list_buffer_, kSourceBuffer, joined);
+        }
+        if (!destination.empty()) {
+            controller_.view_model().settings().destination = destination;
+            set_buffer(destination_buffer_, kPathBuffer, destination);
+        }
+        controller_.view_model().settings().mode = launch.mode;
+        auto_start_ = launch.auto_start;
+        focus_destination_ = !sources.empty() && destination.empty();
 
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
             std::fprintf(stderr, "dynacopy-gui: SDL_Init failed: %s\n", SDL_GetError());
@@ -115,6 +201,20 @@ public:
         }
         imgui_gl_ready_ = true;
         return true;
+    }
+
+    void start_if_requested() {
+        if (!auto_start_) {
+            return;
+        }
+        auto_start_ = false;
+        if (controller_.view_model().can_start()) {
+            controller_.start();
+        } else {
+            controller_.view_model().add_log(
+                dynacopy::LogLevel::Warning,
+                "Auto-start requested but sources/destination are incomplete.");
+        }
     }
 
     int run() {
@@ -244,10 +344,17 @@ private:
             }
         }
         if (to_source) {
-            copy_buffer(source_buffer_, kPathBuffer, pending_drop_path_.c_str());
-            controller_.view_model().settings().source = pending_drop_path_;
+            std::vector<std::string>& sources =
+                controller_.view_model().settings().sources;
+            if (std::find(sources.begin(), sources.end(), pending_drop_path_) ==
+                sources.end()) {
+                sources.push_back(pending_drop_path_);
+            }
+            controller_.view_model().settings().source = sources.front();
+            const std::string joined = join_source_lines(sources);
+            set_buffer(source_list_buffer_, kSourceBuffer, joined);
             controller_.view_model().add_log(
-                dynacopy::LogLevel::Info, "Source: " + pending_drop_path_);
+                dynacopy::LogLevel::Info, "Source added: " + pending_drop_path_);
         } else {
             copy_buffer(destination_buffer_, kPathBuffer,
                         pending_drop_path_.c_str());
@@ -299,27 +406,35 @@ private:
         dynacopy::TransferViewModel& view = controller_.view_model();
         dynacopy::GuiSettings& settings = view.settings();
 
-        ImGui::BeginChild("source_card", ImVec2(0, 88), true,
+        ImGui::BeginChild("source_card", ImVec2(0, 118), true,
                           ImGuiWindowFlags_NoScrollbar);
         source_zone_.min = ImGui::GetWindowPos();
         source_zone_.max = ImVec2(source_zone_.min.x + ImGui::GetWindowSize().x,
                                   source_zone_.min.y + ImGui::GetWindowSize().y);
         source_zone_.valid = true;
-        ImGui::TextUnformatted("Source folder");
+        ImGui::TextUnformatted("Source items (one path per line)");
         ImGui::SetNextItemWidth(-110.0f);
         ImGui::BeginDisabled(active);
-        if (ImGui::InputText("##source", source_buffer_, kPathBuffer)) {
-            settings.source = source_buffer_;
+        if (ImGui::InputTextMultiline("##sources", source_list_buffer_,
+                                      kSourceBuffer, ImVec2(-110, 64))) {
+            settings.sources = split_source_lines(source_list_buffer_);
+            settings.source = settings.sources.empty() ? std::string()
+                                                       : settings.sources.front();
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(active);
-        if (ImGui::Button("Browse##source", ImVec2(96, 0))) {
+        if (ImGui::Button("Add folder##source", ImVec2(96, 0))) {
             std::string picked;
             if (dynacopy::gui::pick_folder(picked)) {
-                copy_buffer(source_buffer_, kPathBuffer, picked.c_str());
-                settings.source = picked;
-                view.add_log(dynacopy::LogLevel::Info, "Source: " + picked);
+                if (std::find(settings.sources.begin(), settings.sources.end(),
+                              picked) == settings.sources.end()) {
+                    settings.sources.push_back(picked);
+                }
+                settings.source = settings.sources.front();
+                const std::string joined = join_source_lines(settings.sources);
+                set_buffer(source_list_buffer_, kSourceBuffer, joined);
+                view.add_log(dynacopy::LogLevel::Info, "Source added: " + picked);
             } else {
                 view.add_log(dynacopy::LogLevel::Warning,
                              "No folder picker available; type a path or install "
@@ -327,7 +442,7 @@ private:
             }
         }
         ImGui::EndDisabled();
-        ImGui::TextDisabled("Drop a folder here or type a path");
+        ImGui::TextDisabled("Drop folders/files here or type paths");
         ImGui::EndChild();
 
         ImGui::BeginChild("destination_card", ImVec2(0, 88), true,
@@ -339,6 +454,10 @@ private:
         destination_zone_.valid = true;
         ImGui::TextUnformatted("Destination folder");
         ImGui::SetNextItemWidth(-110.0f);
+        if (focus_destination_) {
+            ImGui::SetKeyboardFocusHere();
+            focus_destination_ = false;
+        }
         ImGui::BeginDisabled(active);
         if (ImGui::InputText("##destination", destination_buffer_, kPathBuffer)) {
             settings.destination = destination_buffer_;
@@ -383,6 +502,13 @@ private:
             ImGui::Checkbox("No overwrite", &settings.no_overwrite);
             ImGui::SameLine();
             ImGui::Checkbox("Dry run", &settings.dry_run);
+            ImGui::SameLine();
+            ImGui::Checkbox("Clipboard paste agent", &settings.intercept_paste);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Opt-in Ctrl+V interceptor; install it with "
+                    "dynacopy-integrate install --intercept-paste");
+            }
 
             int threads = static_cast<int>(settings.threads);
             ImGui::SetNextItemWidth(180);
@@ -621,7 +747,7 @@ private:
     bool imgui_context_ = false;
 
     dynacopy::GuiController controller_;
-    char source_buffer_[kPathBuffer] = {0};
+    char source_list_buffer_[kSourceBuffer] = {0};
     char destination_buffer_[kPathBuffer] = {0};
     char exclude_buffer_[kPatternBuffer] = {0};
     char include_buffer_[kPatternBuffer] = {0};
@@ -629,6 +755,8 @@ private:
     DropZone source_zone_;
     DropZone destination_zone_;
     bool dark_theme_ = true;
+    bool auto_start_ = false;
+    bool focus_destination_ = false;
     bool pending_drop_ = false;
     std::string pending_drop_path_;
     float pending_drop_x_ = 0.0f;
@@ -640,8 +768,14 @@ private:
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("Usage: dynacopy-gui [source] [destination]\n"
-                        "Interactive SDL2 + Dear ImGui front end for DynaCopy.\n");
+            std::printf(
+                "Usage: dynacopy-gui [options] [sources...]\n"
+                "  --mode copy|move|sync|mirror  Transfer mode\n"
+                "  --auto-start                  Start immediately when valid\n"
+                "  --src <path...>               One or more source paths\n"
+                "  --dst <directory>              Destination directory\n"
+                "  (legacy: dynacopy-gui <source> <destination>)\n"
+                "Interactive SDL2 + Dear ImGui front end for DynaCopy.\n");
             return 0;
         }
         if (std::strcmp(argv[i], "--version") == 0) {
@@ -654,5 +788,6 @@ int main(int argc, char** argv) {
     if (!app.initialize(argc, argv)) {
         return 1;
     }
+    app.start_if_requested();
     return app.run();
 }
