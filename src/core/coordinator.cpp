@@ -14,14 +14,18 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "dynacopy/buffer_pool.h"
+#include "dynacopy/filter.h"
+#include "dynacopy/hash.h"
 #include "dynacopy/platform.h"
 #include "dynacopy/retry.h"
 #include "dynacopy/thread_pool.h"
@@ -38,8 +42,11 @@ struct CopyCoordinator::Control {
 
     std::atomic<std::uint64_t> bytes{0};
     std::atomic<std::uint64_t> total_bytes{0};
+    std::atomic<std::uint64_t> bytes_skipped{0};
     std::atomic<std::uint64_t> files_copied{0};
     std::atomic<std::uint64_t> files_total{0};
+    std::atomic<std::uint64_t> files_deleted{0};
+    std::atomic<std::uint64_t> files_verified{0};
     std::atomic<unsigned> active_workers{0};
     std::atomic<double> speed{0.0};
     std::chrono::steady_clock::time_point started{};
@@ -74,9 +81,13 @@ struct SharedState {
     std::atomic<std::uint64_t> files_failed{0};
     std::atomic<std::uint64_t> files_skipped{0};
     std::atomic<std::uint64_t> dirs_created{0};
+    std::atomic<std::uint64_t> dirs_deleted{0};
     std::atomic<std::uint64_t> symlinks_copied{0};
     std::atomic<std::uint64_t> symlinks_skipped{0};
+    std::atomic<std::uint64_t> files_deleted{0};
+    std::atomic<std::uint64_t> files_verified{0};
     std::atomic<std::uint64_t> bytes_copied{0};
+    std::atomic<std::uint64_t> bytes_skipped{0};
     std::atomic<std::uint64_t> other_errors{0};
 
     mutable std::mutex error_mutex;
@@ -138,14 +149,58 @@ bool is_within(const std::string& child, const std::string& parent) {
     return boundary == '/' || boundary == '\\';
 }
 
+std::string relative_key(std::string relative) {
+    for (char& ch : relative) {
+        if (ch == '\\') {
+            ch = '/';
+        }
+    }
+    while (relative.rfind("./", 0) == 0) {
+        relative.erase(0, 2);
+    }
+    while (!relative.empty() && relative.front() == '/') {
+        relative.erase(relative.begin());
+    }
+    while (!relative.empty() && relative.back() == '/') {
+        relative.pop_back();
+    }
+#if defined(_WIN32)
+    relative = ascii_lower(relative);
+#endif
+    return relative;
+}
+
+bool same_or_newer_mtime(const DirEntry& destination, const DirEntry& source) {
+    if (destination.mtime_sec != source.mtime_sec) {
+        return destination.mtime_sec > source.mtime_sec;
+    }
+    return destination.mtime_nsec >= source.mtime_nsec;
+}
+
+bool sync_skip_candidate(const std::string& destination, const DirEntry& source) {
+    DirEntry info;
+    Error err;
+    return pal::get_file_info(destination, info, err) &&
+           info.type == FileType::Regular && info.size == source.size &&
+           same_or_newer_mtime(info, source);
+}
+
+bool is_root_path(const std::string& path) {
+    return !path.empty() && pal::path_parent(path) == path;
+}
+
 void populate_stats(const SharedState& shared, double elapsed, CopyStats& stats) {
     stats.files_copied = shared.files_copied.load(std::memory_order_relaxed);
     stats.files_failed = shared.files_failed.load(std::memory_order_relaxed);
     stats.files_skipped = shared.files_skipped.load(std::memory_order_relaxed);
     stats.dirs_created = shared.dirs_created.load(std::memory_order_relaxed);
+    stats.dirs_deleted = shared.dirs_deleted.load(std::memory_order_relaxed);
     stats.symlinks_copied = shared.symlinks_copied.load(std::memory_order_relaxed);
     stats.symlinks_skipped = shared.symlinks_skipped.load(std::memory_order_relaxed);
+    stats.files_deleted = shared.files_deleted.load(std::memory_order_relaxed);
+    stats.files_verified = shared.files_verified.load(std::memory_order_relaxed);
     stats.bytes_copied = shared.bytes_copied.load(std::memory_order_relaxed);
+    stats.bytes_skipped = shared.bytes_skipped.load(std::memory_order_relaxed);
     stats.elapsed_seconds = elapsed;
     {
         std::lock_guard<std::mutex> lock(shared.error_mutex);
@@ -207,8 +262,11 @@ ProgressSnapshot CopyCoordinator::progress() const {
     snapshot.state = control_->state.load();
     snapshot.bytes_copied = control_->bytes.load(std::memory_order_relaxed);
     snapshot.total_bytes = control_->total_bytes.load(std::memory_order_relaxed);
+    snapshot.bytes_skipped = control_->bytes_skipped.load(std::memory_order_relaxed);
     snapshot.files_copied = control_->files_copied.load(std::memory_order_relaxed);
     snapshot.files_total = control_->files_total.load(std::memory_order_relaxed);
+    snapshot.files_deleted = control_->files_deleted.load(std::memory_order_relaxed);
+    snapshot.files_verified = control_->files_verified.load(std::memory_order_relaxed);
     snapshot.active_workers = control_->active_workers.load(std::memory_order_relaxed);
     std::chrono::steady_clock::time_point started{};
     std::chrono::steady_clock::time_point finished{};
@@ -241,8 +299,11 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     control_->cancel.store(false);
     control_->bytes.store(0);
     control_->total_bytes.store(0);
+    control_->bytes_skipped.store(0);
     control_->files_copied.store(0);
     control_->files_total.store(0);
+    control_->files_deleted.store(0);
+    control_->files_verified.store(0);
     control_->active_workers.store(0);
     control_->speed.store(0.0);
     {
@@ -285,6 +346,9 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     (void)failure_guard;
 
     const auto started = control_->started;
+    const bool dry_run = options_.dry_run;
+    const bool sync_mode = options_.sync || options_.mirror;
+    const PathFilter filter(options_.includes, options_.excludes);
     const std::string src_root = pal::absolute_path(source);
     const std::string dst_root = pal::absolute_path(destination);
 
@@ -313,6 +377,21 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     }
     if (src_root == dst_root || is_within(dst_root, src_root)) {
         return fail_early("destination must not be the source or inside it: " + dst_root);
+    }
+    if (options_.mirror && is_root_path(dst_root)) {
+        return fail_early("refusing to mirror a filesystem root: " + dst_root);
+    }
+    if (options_.mirror && is_within(src_root, dst_root)) {
+        return fail_early("refusing to mirror into a destination that contains the source: " +
+                          dst_root);
+    }
+    if (options_.mirror && pal::path_exists(dst_root)) {
+        DirEntry destination_info;
+        Error destination_err;
+        if (pal::get_file_info(dst_root, destination_info, destination_err) &&
+            destination_info.type == FileType::Symlink) {
+            return fail_early("refusing to mirror into a symlink: " + dst_root);
+        }
     }
 
     std::string canonical_source;
@@ -365,7 +444,11 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     }
 
     Error err;
-    if (!pal::create_directories(dst_root, err)) {
+    if (dry_run) {
+        if (pal::path_exists(dst_root) && !pal::is_directory(dst_root)) {
+            return fail_early("destination is not a directory: " + dst_root);
+        }
+    } else if (!pal::create_directories(dst_root, err)) {
         return fail_early(err.message.empty() ? dst_root : err.message);
     }
 
@@ -378,12 +461,19 @@ bool CopyCoordinator::copy_tree(const std::string& source,
 
     SharedState shared;
     std::vector<DirectoryTimestamp> directory_times;
+    std::unordered_set<std::string> source_entries;
+    std::vector<std::string> source_directories;
+    std::vector<std::string> source_cleanup_links;
     AlignedBufferPool pool(options_.buffer_size, buffer_count);
     ThreadPool workers(thread_count);
 
+    if (options_.move && !dry_run) {
+        source_directories.push_back(src_root);
+    }
+
     DirEntry root_info;
     Error root_err;
-    if (pal::get_file_info(src_root, root_info, root_err)) {
+    if (!dry_run && pal::get_file_info(src_root, root_info, root_err)) {
         if (options_.preserve_timestamps) {
             DirectoryTimestamp record;
             record.path = dst_root;
@@ -466,8 +556,6 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                                const std::string& src_path,
                                const std::string& dst_path,
                                const DirEntry& info) {
-        control_->files_total.fetch_add(1, std::memory_order_relaxed);
-        control_->total_bytes.fetch_add(info.size, std::memory_order_relaxed);
         const bool queued =
             workers.submit([this, &pool, &shared, src_path, dst_path, info] {
             control_->active_workers.fetch_add(1, std::memory_order_relaxed);
@@ -529,19 +617,33 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                         [this, &request, &outcome, &task_bytes](Error& attempt_error) {
                             const std::uint64_t before =
                                 task_bytes.load(std::memory_order_relaxed);
-                            if (pal::copy_file(request, outcome, attempt_error)) {
-                                return true;
+                            if (!pal::copy_file(request, outcome, attempt_error)) {
+                                const std::uint64_t after =
+                                    task_bytes.load(std::memory_order_relaxed);
+                                const std::uint64_t delta = after - before;
+                                if (delta > 0) {
+                                    task_bytes.fetch_sub(delta, std::memory_order_relaxed);
+                                    control_->bytes.fetch_sub(delta,
+                                                              std::memory_order_relaxed);
+                                }
+                                return false;
                             }
-                            // Roll back progress reported by a failed attempt so
-                            // retries and cancellation do not over-count bytes.
-                            const std::uint64_t after =
-                                task_bytes.load(std::memory_order_relaxed);
-                            const std::uint64_t delta = after - before;
-                            if (delta > 0) {
-                                task_bytes.fetch_sub(delta, std::memory_order_relaxed);
-                                control_->bytes.fetch_sub(delta, std::memory_order_relaxed);
+                            if (options_.verify && !verify_files(request.source,
+                                                                 request.destination,
+                                                                 attempt_error)) {
+                                const std::uint64_t after =
+                                    task_bytes.load(std::memory_order_relaxed);
+                                const std::uint64_t delta = after - before;
+                                if (delta > 0) {
+                                    task_bytes.fetch_sub(delta, std::memory_order_relaxed);
+                                    control_->bytes.fetch_sub(delta,
+                                                              std::memory_order_relaxed);
+                                }
+                                Error cleanup_err;
+                                pal::remove_file(request.destination, cleanup_err);
+                                return false;
                             }
-                            return false;
+                            return true;
                         },
                         [this] { return control_->cancel.load(); },
                         [this] { return control_->pause_gate(); }, task_error);
@@ -559,10 +661,31 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                                                       std::memory_order_relaxed);
                         }
                     }
-                    shared.files_copied.fetch_add(1, std::memory_order_relaxed);
-                    shared.bytes_copied.fetch_add(outcome.bytes_copied,
-                                                  std::memory_order_relaxed);
-                    control_->files_copied.fetch_add(1, std::memory_order_relaxed);
+                    if (options_.verify) {
+                        shared.files_verified.fetch_add(1, std::memory_order_relaxed);
+                        control_->files_verified.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (options_.move) {
+                        Error remove_err;
+                        if (!pal::remove_file(src_path, remove_err)) {
+                            success = false;
+                            task_error = remove_err;
+                        } else {
+                            shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                            control_->files_deleted.fetch_add(1,
+                                                              std::memory_order_relaxed);
+                        }
+                    }
+                    if (success) {
+                        shared.files_copied.fetch_add(1, std::memory_order_relaxed);
+                        shared.bytes_copied.fetch_add(outcome.bytes_copied,
+                                                      std::memory_order_relaxed);
+                        control_->files_copied.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        shared.files_failed.fetch_add(1, std::memory_order_relaxed);
+                        shared.record_error(task_error.message.empty() ? src_path
+                                                                       : task_error.message);
+                    }
                 } else if (task_error.code != ErrorCode::Cancelled) {
                     shared.files_failed.fetch_add(1, std::memory_order_relaxed);
                     shared.record_error(task_error.message.empty() ? src_path
@@ -593,9 +716,51 @@ bool CopyCoordinator::copy_tree(const std::string& source,
         }
     };
 
+    auto process_regular = [this, &filter, &shared, &enqueue_regular, dry_run,
+                            sync_mode](const std::string& src_path,
+                                       const std::string& dst_path,
+                                       const std::string& relative,
+                                       const DirEntry& info) {
+        control_->files_total.fetch_add(1, std::memory_order_relaxed);
+        control_->total_bytes.fetch_add(info.size, std::memory_order_relaxed);
+
+        if (!filter.selected(relative)) {
+            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
+            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            return;
+        }
+        if (!options_.overwrite && pal::path_exists(dst_path)) {
+            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
+            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            return;
+        }
+        if (sync_mode && sync_skip_candidate(dst_path, info)) {
+            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
+            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            return;
+        }
+
+        if (dry_run) {
+            shared.files_copied.fetch_add(1, std::memory_order_relaxed);
+            shared.bytes_copied.fetch_add(info.size, std::memory_order_relaxed);
+            control_->files_copied.fetch_add(1, std::memory_order_relaxed);
+            control_->bytes.fetch_add(info.size, std::memory_order_relaxed);
+            if (options_.move) {
+                shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        enqueue_regular(src_path, dst_path, info);
+    };
+
     struct Frame {
         std::string source;
         std::string destination;
+        std::string relative;
         std::vector<std::string> ancestors;  // canonical keys, Dereference only
     };
     std::vector<Frame> stack;
@@ -603,17 +768,26 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     if (options_.symlinks == SymlinkPolicy::Dereference) {
         root_ancestors.push_back(canonical_key(src_root));
     }
-    stack.push_back(Frame{src_root, dst_root, std::move(root_ancestors)});
+    stack.push_back(Frame{src_root, dst_root, std::string(), std::move(root_ancestors)});
 
     auto process_symlink = [&](const std::string& src_child, const std::string& dst_child,
-                               const DirEntry& entry,
+                               const std::string& relative, const DirEntry& entry,
                                const std::vector<std::string>& ancestors,
                                std::vector<Frame>& frames) {
+        if (filter.excluded(relative)) {
+            return;
+        }
+        source_entries.insert(relative_key(relative));
+
         if (options_.symlinks == SymlinkPolicy::Skip) {
             shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if (options_.symlinks == SymlinkPolicy::CopyLink) {
+            if (!filter.selected(relative)) {
+                shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             if (!options_.overwrite && pal::path_exists(dst_child)) {
                 shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
                 return;
@@ -632,6 +806,14 @@ bool CopyCoordinator::copy_tree(const std::string& source,
             if (pal::get_file_info_follow(src_child, followed, follow_err)) {
                 target_is_directory = followed.type == FileType::Directory;
             }
+            if (dry_run) {
+                shared.symlinks_copied.fetch_add(1, std::memory_order_relaxed);
+                if (options_.move) {
+                    shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
             if (options_.overwrite && pal::path_exists(dst_child)) {
                 Error remove_err;
                 if (!pal::remove_file(dst_child, remove_err)) {
@@ -646,6 +828,17 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                 return;
             }
             shared.symlinks_copied.fetch_add(1, std::memory_order_relaxed);
+            if (options_.move) {
+                Error remove_err;
+                if (pal::remove_file(src_child, remove_err)) {
+                    shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    shared.record_error(remove_err.message.empty() ? src_child
+                                                                   : remove_err.message);
+                    shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             return;
         }
 
@@ -663,30 +856,35 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                 shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            Error mkdir_err;
-            if (!pal::create_directory(dst_child, mkdir_err)) {
-                shared.record_error(mkdir_err.message.empty() ? dst_child : mkdir_err.message);
-                shared.other_errors.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
-            if (options_.preserve_timestamps) {
-                DirectoryTimestamp record;
-                record.path = dst_child;
-                record.times = FileTimes::from_entry(followed);
-                directory_times.push_back(std::move(record));
+            if (dry_run) {
+                shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                Error mkdir_err;
+                if (!pal::create_directory(dst_child, mkdir_err)) {
+                    shared.record_error(mkdir_err.message.empty() ? dst_child
+                                                                 : mkdir_err.message);
+                    shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
+                if (options_.preserve_timestamps) {
+                    DirectoryTimestamp record;
+                    record.path = dst_child;
+                    record.times = FileTimes::from_entry(followed);
+                    directory_times.push_back(std::move(record));
+                }
+                if (options_.move) {
+                    source_cleanup_links.push_back(src_child);
+                }
             }
             std::vector<std::string> child_ancestors = ancestors;
             child_ancestors.push_back(key);
-            frames.push_back(Frame{src_child, dst_child, std::move(child_ancestors)});
+            frames.push_back(Frame{src_child, dst_child, relative,
+                                   std::move(child_ancestors)});
         } else if (followed.type == FileType::Regular) {
-            if (!options_.overwrite && pal::path_exists(dst_child)) {
-                shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
             DirEntry copy_info = followed;
             copy_info.name = entry.name;
-            enqueue_regular(src_child, dst_child, copy_info);
+            process_regular(src_child, dst_child, relative, copy_info);
         } else {
             shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
         }
@@ -718,8 +916,14 @@ bool CopyCoordinator::copy_tree(const std::string& source,
             }
             const std::string src_child = pal::path_join(frame.source, entry.name);
             const std::string dst_child = pal::path_join(frame.destination, entry.name);
+            const std::string relative =
+                frame.relative.empty() ? entry.name : frame.relative + "/" + entry.name;
 
             if (entry.type == FileType::Directory) {
+                if (filter.excluded(relative)) {
+                    continue;
+                }
+                source_entries.insert(relative_key(relative));
                 std::vector<std::string> child_ancestors = frame.ancestors;
                 if (options_.symlinks == SymlinkPolicy::Dereference) {
                     const std::string key = canonical_key(src_child);
@@ -730,30 +934,41 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                     }
                     child_ancestors.push_back(key);
                 }
-                Error mkdir_err;
-                if (!pal::create_directory(dst_child, mkdir_err)) {
-                    shared.record_error(mkdir_err.message.empty() ? dst_child
-                                                                 : mkdir_err.message);
-                    shared.other_errors.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+                if (dry_run) {
+                    shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    Error mkdir_err;
+                    if (!pal::create_directory(dst_child, mkdir_err)) {
+                        shared.record_error(mkdir_err.message.empty() ? dst_child
+                                                                     : mkdir_err.message);
+                        shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
+                    if (options_.move) {
+                        source_directories.push_back(src_child);
+                    }
+                    if (options_.preserve_timestamps) {
+                        DirectoryTimestamp record;
+                        record.path = dst_child;
+                        record.times = FileTimes::from_entry(entry);
+                        directory_times.push_back(std::move(record));
+                    }
                 }
-                shared.dirs_created.fetch_add(1, std::memory_order_relaxed);
-                if (options_.preserve_timestamps) {
-                    DirectoryTimestamp record;
-                    record.path = dst_child;
-                    record.times = FileTimes::from_entry(entry);
-                    directory_times.push_back(std::move(record));
-                }
-                stack.push_back(Frame{src_child, dst_child, std::move(child_ancestors)});
+                stack.push_back(Frame{src_child, dst_child, relative,
+                                      std::move(child_ancestors)});
             } else if (entry.type == FileType::Regular) {
-                if (!options_.overwrite && pal::path_exists(dst_child)) {
-                    shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+                if (!filter.excluded(relative)) {
+                    source_entries.insert(relative_key(relative));
                 }
-                enqueue_regular(src_child, dst_child, entry);
+                process_regular(src_child, dst_child, relative, entry);
             } else if (entry.type == FileType::Symlink) {
-                process_symlink(src_child, dst_child, entry, frame.ancestors, stack);
+                process_symlink(src_child, dst_child, relative, entry, frame.ancestors,
+                                stack);
             } else {
+                if (!filter.excluded(relative)) {
+                    source_entries.insert(relative_key(relative));
+                }
                 shared.symlinks_skipped.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -765,7 +980,141 @@ bool CopyCoordinator::copy_tree(const std::string& source,
 
     workers.wait_idle();
 
-    if (options_.preserve_timestamps) {
+    if (options_.mirror) {
+        struct DestinationEntry {
+            std::string path;
+            std::string relative;
+            FileType type = FileType::Other;
+            bool protected_path = false;
+            bool has_protected = false;
+            bool has_source = false;
+        };
+        std::vector<DestinationEntry> destination_entries;
+        std::function<std::pair<bool, bool>(const std::string&, const std::string&)> walk =
+            [&](const std::string& path, const std::string& relative) -> std::pair<bool, bool> {
+            Error open_err;
+            std::unique_ptr<pal::DirReader> reader = pal::DirReader::open(path, open_err);
+            if (!reader) {
+                shared.record_error(open_err.message.empty() ? path : open_err.message);
+                shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                return {false, false};
+            }
+            bool has_protected = false;
+            bool has_source = false;
+            DirEntry entry;
+            Error read_err;
+            while (reader->next(entry, read_err)) {
+                const std::string child_path = pal::path_join(path, entry.name);
+                const std::string child_relative =
+                    relative.empty() ? entry.name : relative + "/" + entry.name;
+                const bool protected_path =
+                    filter.protected_from_mirror(child_relative);
+                const bool source_path =
+                    source_entries.find(relative_key(child_relative)) !=
+                    source_entries.end();
+
+                if (entry.type == FileType::Directory) {
+                    const auto child_flags = walk(child_path, child_relative);
+                    DestinationEntry child;
+                    child.path = child_path;
+                    child.relative = child_relative;
+                    child.type = entry.type;
+                    child.protected_path = protected_path;
+                    child.has_protected = protected_path || child_flags.first;
+                    child.has_source = source_path || child_flags.second;
+                    has_protected = has_protected || child.has_protected;
+                    has_source = has_source || child.has_source;
+                    destination_entries.push_back(std::move(child));
+                } else {
+                    DestinationEntry child;
+                    child.path = child_path;
+                    child.relative = child_relative;
+                    child.type = entry.type;
+                    child.protected_path = protected_path;
+                    child.has_protected = protected_path;
+                    child.has_source = source_path;
+                    has_protected = has_protected || child.has_protected;
+                    has_source = has_source || child.has_source;
+                    destination_entries.push_back(std::move(child));
+                }
+            }
+            if (read_err) {
+                shared.record_error(read_err.message.empty() ? path : read_err.message);
+                shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            return {has_protected, has_source};
+        };
+
+        if (pal::path_exists(dst_root)) {
+            walk(dst_root, std::string());
+        }
+
+        for (const DestinationEntry& entry : destination_entries) {
+            if (entry.protected_path || entry.has_source) {
+                continue;
+            }
+            if (entry.type == FileType::Directory) {
+                if (entry.has_protected) {
+                    continue;
+                }
+                if (dry_run) {
+                    shared.dirs_deleted.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                Error remove_err;
+                if (pal::remove_directory(entry.path, remove_err)) {
+                    shared.dirs_deleted.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    shared.record_error(remove_err.message.empty() ? entry.path
+                                                                   : remove_err.message);
+                    shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                if (dry_run) {
+                    shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                Error remove_err;
+                if (pal::remove_file(entry.path, remove_err)) {
+                    shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    shared.record_error(remove_err.message.empty() ? entry.path
+                                                                   : remove_err.message);
+                    shared.other_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    if (options_.move && !dry_run) {
+        if (shared.files_failed.load(std::memory_order_relaxed) == 0 &&
+            shared.other_errors.load(std::memory_order_relaxed) == 0) {
+            for (const std::string& link : source_cleanup_links) {
+                Error remove_err;
+                if (pal::remove_file(link, remove_err)) {
+                    shared.files_deleted.fetch_add(1, std::memory_order_relaxed);
+                    control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        // Delete empty source directories deepest-first. Non-empty directories
+        // (for example ones containing excluded or skipped files) are left in
+        // place, so a move never removes data it did not copy.
+        std::sort(source_directories.begin(), source_directories.end(),
+                  [](const std::string& left, const std::string& right) {
+                      return left.size() > right.size();
+                  });
+        for (const std::string& directory : source_directories) {
+            Error remove_err;
+            if (pal::remove_directory(directory, remove_err)) {
+                shared.dirs_deleted.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    if (options_.preserve_timestamps && !dry_run) {
         for (auto it = directory_times.rbegin(); it != directory_times.rend(); ++it) {
             Error time_err;
             if (!pal::set_file_times(it->path, it->times, time_err)) {

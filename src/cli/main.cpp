@@ -52,6 +52,14 @@ void print_usage(std::FILE* out) {
                  "  --symlinks MODE      skip | preserve | follow (default: platform)\n"
                  "  --no-overwrite       Skip files that already exist\n"
                  "  --no-preserve-times  Do not restore source timestamps\n"
+                 "  --sync, --update     Skip files already present with equal size and\n"
+                 "                       same-or-newer modification time\n"
+                 "  --mirror             Sync, then delete destination extras (filter-aware)\n"
+                 "  --move               Delete source files/dirs after successful copies\n"
+                 "  --verify             Compare xxHash64 of source and destination\n"
+                 "  --exclude PATTERN    Exclude matching paths (repeatable)\n"
+                 "  --include PATTERN    Only copy matching paths (repeatable whitelist)\n"
+                 "  --dry-run            Plan and report without changing the filesystem\n"
                  "  -q, --quiet          Only print the final summary and errors\n"
                  "  --                   Treat the remaining arguments as paths\n"
                  "  -h, --help           Show this help and exit\n"
@@ -157,6 +165,13 @@ int run(const std::vector<std::string>& args) {
     bool preserve_times = true;
     bool overwrite = true;
     bool quiet = false;
+    bool sync = false;
+    bool mirror = false;
+    bool move = false;
+    bool verify = false;
+    bool dry_run = false;
+    std::vector<std::string> excludes;
+    std::vector<std::string> includes;
 
     auto next_value = [&](int& index, const char* option) -> const char* {
         if (index + 1 >= argc) {
@@ -186,6 +201,40 @@ int run(const std::vector<std::string>& args) {
         }
         if (arg == "--no-overwrite") {
             overwrite = false;
+            continue;
+        }
+        if (arg == "--sync" || arg == "--update") {
+            sync = true;
+            continue;
+        }
+        if (arg == "--mirror") {
+            mirror = true;
+            sync = true;
+            continue;
+        }
+        if (arg == "--move") {
+            move = true;
+            continue;
+        }
+        if (arg == "--verify") {
+            verify = true;
+            continue;
+        }
+        if (arg == "--dry-run") {
+            dry_run = true;
+            continue;
+        }
+        if (arg == "--exclude" || arg == "--include") {
+            const char* value = next_value(i, arg.c_str());
+            if (value == nullptr || *value == '\0') {
+                std::fprintf(stderr, "error: %s requires a pattern\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--exclude") {
+                excludes.emplace_back(value);
+            } else {
+                includes.emplace_back(value);
+            }
             continue;
         }
         if (arg == "--threads") {
@@ -255,6 +304,26 @@ int run(const std::vector<std::string>& args) {
             }
             continue;
         }
+        const std::string exclude_prefix = "--exclude=";
+        const std::string include_prefix = "--include=";
+        if (arg.compare(0, exclude_prefix.size(), exclude_prefix) == 0) {
+            const std::string pattern = arg.substr(exclude_prefix.size());
+            if (pattern.empty()) {
+                std::fprintf(stderr, "error: --exclude requires a pattern\n");
+                return 2;
+            }
+            excludes.push_back(pattern);
+            continue;
+        }
+        if (arg.compare(0, include_prefix.size(), include_prefix) == 0) {
+            const std::string pattern = arg.substr(include_prefix.size());
+            if (pattern.empty()) {
+                std::fprintf(stderr, "error: --include requires a pattern\n");
+                return 2;
+            }
+            includes.push_back(pattern);
+            continue;
+        }
         if (arg == "--") {
             for (++i; i < argc; ++i) {
                 positional.push_back(args[static_cast<std::size_t>(i)]);
@@ -281,6 +350,13 @@ int run(const std::vector<std::string>& args) {
     options.retries = retries;
     options.retry_wait_ms = wait_ms;
     options.symlinks = symlinks;
+    options.sync = sync;
+    options.mirror = mirror;
+    options.move = move;
+    options.verify = verify;
+    options.dry_run = dry_run;
+    options.excludes = excludes;
+    options.includes = includes;
 
     dynacopy::CopyCoordinator coordinator(options);
     dynacopy::CopyStats stats;
@@ -335,19 +411,47 @@ int run(const std::vector<std::string>& args) {
     }
 
     if (!quiet) {
-        std::printf("Copied %" PRIu64 " files, %" PRIu64
-                    " links, %s in %.3f s (%.1f MiB/s)\n",
-                    stats.files_copied, stats.symlinks_copied,
-                    human_bytes(stats.bytes_copied).c_str(), seconds,
-                    throughput / (1024.0 * 1024.0));
-        std::printf("Directories: %" PRIu64 "  Skipped: %" PRIu64
-                    "  Failed: %" PRIu64 "  State: %s\n",
-                    stats.dirs_created, stats.files_skipped + stats.symlinks_skipped,
-                    stats.files_failed, dynacopy::to_string(coordinator.state()));
+        if (dry_run) {
+            std::printf("Dry run: would copy %" PRIu64 " files, %" PRIu64
+                        " links, %s\n",
+                        stats.files_copied, stats.symlinks_copied,
+                        human_bytes(stats.bytes_copied).c_str());
+            std::printf("Would skip %" PRIu64 " entries (%s), create %" PRIu64
+                        " dirs, delete %" PRIu64 " files / %" PRIu64
+                        " dirs; State: %s\n",
+                        stats.files_skipped + stats.symlinks_skipped,
+                        human_bytes(stats.bytes_skipped).c_str(), stats.dirs_created,
+                        stats.files_deleted, stats.dirs_deleted,
+                        dynacopy::to_string(coordinator.state()));
+        } else {
+            std::printf("Copied %" PRIu64 " files, %" PRIu64
+                        " links, %s in %.3f s (%.1f MiB/s)\n",
+                        stats.files_copied, stats.symlinks_copied,
+                        human_bytes(stats.bytes_copied).c_str(), seconds,
+                        throughput / (1024.0 * 1024.0));
+            std::printf("Directories: %" PRIu64 "  Skipped: %" PRIu64
+                        " (%s)  Deleted: %" PRIu64 " files / %" PRIu64
+                        " dirs  Verified: %" PRIu64 "  Failed: %" PRIu64
+                        "  State: %s\n",
+                        stats.dirs_created,
+                        stats.files_skipped + stats.symlinks_skipped,
+                        human_bytes(stats.bytes_skipped).c_str(), stats.files_deleted,
+                        stats.dirs_deleted, stats.files_verified, stats.files_failed,
+                        dynacopy::to_string(coordinator.state()));
+        }
     } else {
-        std::printf("%" PRIu64 " files, %" PRIu64 " links, %s, %" PRIu64 " failed\n",
-                    stats.files_copied, stats.symlinks_copied,
-                    human_bytes(stats.bytes_copied).c_str(), stats.files_failed);
+        if (dry_run) {
+            std::printf("dry-run: %" PRIu64 " files, %s, %" PRIu64
+                        " files deleted, %" PRIu64 " failed\n",
+                        stats.files_copied, human_bytes(stats.bytes_copied).c_str(),
+                        stats.files_deleted, stats.files_failed);
+        } else {
+            std::printf("%" PRIu64 " files, %" PRIu64 " links, %s, %" PRIu64
+                        " deleted, %" PRIu64 " verified, %" PRIu64 " failed\n",
+                        stats.files_copied, stats.symlinks_copied,
+                        human_bytes(stats.bytes_copied).c_str(), stats.files_deleted,
+                        stats.files_verified, stats.files_failed);
+        }
     }
 
     if (!stats.errors.empty()) {

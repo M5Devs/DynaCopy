@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.2.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +46,8 @@ add_library(dynacopy STATIC
     src/core/buffer_pool.cpp
     src/core/thread_pool.cpp
     src/core/retry.cpp
+    src/core/hash.cpp
+    src/core/filter.cpp
     src/core/coordinator.cpp
     ${DYNACOPY_PLATFORM_SOURCES}
 )
@@ -90,6 +92,9 @@ if(DYNACOPY_BUILD_TESTS)
         test_control
         test_symlinks
         test_integration
+        test_hash
+        test_filters
+        test_modes
     )
     foreach(test_name IN LISTS DYNACOPY_TESTS)
         add_executable(dynacopy_${test_name} tests/${test_name}.cpp)

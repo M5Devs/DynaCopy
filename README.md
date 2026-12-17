@@ -6,9 +6,10 @@ heavy external dependencies and native I/O on every platform.
 
 Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
 
-> **Status: Milestone 2 (adaptive copy engine).** The native PAL, aligned
-> buffer pool, thread pool, platform fast paths, retry policy, symlink
-> policies, pause/resume/cancel control and cross-platform CI are in place.
+> **Status: Milestone 3 (Robocopy parity).** The native PAL, aligned buffer
+> pool, thread pool, platform fast paths, retry policy, symlink policies,
+> pause/resume/cancel control, xxHash64 verification, sync/mirror/move modes,
+> glob filtering, dry-run planning and cross-platform CI are in place.
 
 ---
 
@@ -44,10 +45,22 @@ Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
   loops terminate without skipping legitimate duplicate links.
 - **Engine control hooks** — thread-safe `pause()`, `resume()` and `cancel()`
   plus a `ProgressSnapshot` (current file, bytes, totals, B/s, active workers,
-  state) and a `ProgressCallback` for future GUI front ends. Progress
-  accounting uses atomics; the hot I/O path never takes a progress lock.
+  deleted/verified counters, state) and a `ProgressCallback` for future GUI
+  front ends. Progress accounting uses atomics; the hot I/O path never takes a
+  progress lock.
 - **Parallel copy engine** — a fixed thread pool drains per-file tasks through
   a 4096-byte aligned, reusable buffer pool.
+- **Fast verification** — in-tree, dependency-free xxHash64 hashes the source
+  and destination after each copy. `--verify` turns a mismatch into a copy
+  failure and removes the bad destination.
+- **Sync and mirror** — `--sync` / `--update` skip files whose destination has
+  the same size and an equal-or-newer mtime. `--mirror` implies sync and
+  deletes destination extras while protecting excluded/include-filtered paths.
+- **Move** — `--move` deletes each source file only after its copy (and optional
+  verification) succeeds, then removes empty source directories.
+- **Glob filters and dry-run** — repeatable `--exclude` / `--include` patterns
+  (`*`, `?`, `**`, `dir/`) and `--dry-run`, which performs the full scan and
+  plan without creating, modifying or deleting anything.
 - **Cross-platform CI** — GitHub Actions builds and tests on Linux (GCC and
   Clang, Release and ASan/UBSan), Windows (MSVC Release, `/W4 /WX`) and macOS
   (AppleClang Release).
@@ -61,12 +74,16 @@ include/dynacopy/      Public headers for libdynacopy
   buffer_pool.h        AlignedBufferPool with RAII Block leases
   thread_pool.h        ThreadPool + task queue
   retry.h              RetryPolicy and interruptible wait helpers
+  hash.h               XxHash64, hash_file, verify_files
+  filter.h             GlobMatcher and include/exclude PathFilter
   coordinator.h        CopyOptions, CopyStats, CopyCoordinator, progress
   dynacopy.h           Umbrella header
 src/core/              Copy engine
   buffer_pool.cpp
   thread_pool.cpp
   retry.cpp
+  hash.cpp
+  filter.cpp
   coordinator.cpp
 src/platform/
   win32/win32_fs.cpp   Win32 PAL implementation
@@ -118,6 +135,18 @@ dynacopy src dst --no-preserve-times --quiet
 # Skip files that already exist at the destination
 dynacopy src dst --no-overwrite
 
+# Incremental sync: skip files with equal size and same-or-newer mtime
+dynacopy src dst --sync
+
+# Mirror a tree, protecting build output and temp files
+dynacopy src dst --mirror --exclude 'build/' --exclude '*.tmp'
+
+# Copy only C++ sources, but preview the plan without touching the disk
+dynacopy src dst --include '*.cpp' --include '*.h' --dry-run
+
+# Verify every copy with xxHash64, then delete moved source files
+dynacopy src dst --move --verify
+
 # Paths that begin with '-' can be passed after a '--' terminator
 dynacopy -- -source -destination
 ```
@@ -126,8 +155,11 @@ Example summary:
 
 ```
 Copied 5 files, 2 links, 47.8 MiB in 0.033 s (1450.9 MiB/s)
-Directories: 3  Skipped: 0  Failed: 0  State: completed
+Directories: 3  Skipped: 0 (0 B)  Deleted: 0 files / 0 dirs  Verified: 5  Failed: 0  State: completed
 ```
+
+With `--dry-run`, counters are planned counts and the summary is prefixed with
+`Dry run:` / `Would ...`.
 
 Exit codes: `0` success, `1` one or more files failed, `2` usage error,
 `130` cancelled by `SIGINT`/`SIGTERM` (or Ctrl+C on Windows).
@@ -163,16 +195,51 @@ partial files and exits cleanly.
     recursed into. An ancestor set of canonical paths prevents infinite loops.
 - **Overwrite.** With `--no-overwrite` (API: `CopyOptions::overwrite = false`)
   existing destinations are skipped and counted.
+- **Verification.** `--verify` hashes source and destination with in-tree
+  xxHash64 after the copy. A mismatch is reported as a copy failure, the bad
+  destination is removed, and `--move` will not delete the source.
+- **Sync.** `--sync` / `--update` skips a file only when the destination is a
+  regular file with exactly the same size and an mtime equal to or newer than
+  the source. Skipped files count toward `files_skipped` and `bytes_skipped`.
+- **Mirror.** `--mirror` implies sync and, after copying, removes destination
+  files and directories that have no source counterpart. Paths matched by
+  `--exclude` — and paths outside a non-empty `--include` whitelist — are
+  preserved. Mirror refuses filesystem roots and destinations that contain the
+  source.
+- **Move.** `--move` deletes each source file only after its copy and optional
+  verification succeed. Empty source directories are removed deepest-first;
+  directories containing excluded, skipped or failed files remain.
+- **Filters.** `*` matches within a path component, `?` matches one character,
+  `**` crosses directory boundaries, and a trailing `/` matches a directory
+  and its subtree. Patterns without `/` match any path component, so
+  `--exclude '*.tmp'` and `--exclude 'node_modules/'` work at any depth.
+  Excludes win over includes; a non-empty include list is a whitelist.
+- **Dry run.** `--dry-run` performs validation, scanning, filtering, sync and
+  mirror diffing, and reports planned copy/delete/directory counts without
+  creating, modifying or deleting anything. Stats in dry-run are planned
+  counts.
 - **Safety rails.** Copying a directory onto itself or into itself is rejected
-  up front.
+  up front. Mirror additionally rejects filesystem roots and destinations that
+  contain the source.
 
 ## Engine control API
 
 ```cpp
+dynacopy::CopyOptions options;
+options.threads = 8;
+options.verify = true;
+options.sync = true;
+options.mirror = false;
+options.move = false;
+options.dry_run = false;
+options.excludes = {"node_modules/", "*.tmp"};
+options.includes = {};  // non-empty = whitelist
+
 dynacopy::CopyCoordinator coordinator(options);
 coordinator.set_progress_callback([](const dynacopy::ProgressSnapshot& s) {
     // Called from a reporter thread ~10x/second and once at the end.
-    // s.state, s.current_file, s.bytes_copied, s.total_bytes,
+    // s.state, s.current_file, s.bytes_copied, s.total_bytes, s.bytes_skipped,
+    // s.files_copied, s.files_total, s.files_deleted, s.files_verified,
     // s.bytes_per_second, s.active_workers, s.elapsed_seconds
 });
 
@@ -181,13 +248,17 @@ coordinator.resume();
 coordinator.cancel();  // copy_tree() returns false; state becomes Cancelled
 ```
 
+`CopyStats` exposes the final counters, including `files_deleted`,
+`dirs_deleted`, `files_verified`, `bytes_skipped`, `files_total` and
+`bytes_total`, plus the collected error messages.
+
 `pause()` requested before `copy_tree()` starts the copy paused. `progress()`
 can be polled from any thread; counters are atomics and only the current file
 name takes a short mutex.
 
 ## Testing and CI
 
-The CTest suite contains nine tests:
+The CTest suite contains twelve tests:
 
 | Test | Covers |
 | --- | --- |
@@ -199,11 +270,16 @@ The CTest suite contains nine tests:
 | `test_control` | pause/resume/cancel states, progress callback, active cancel |
 | `test_symlinks` | skip / preserve / follow, raw targets, directory cycle |
 | `test_integration` | nested tree, empty/small/10 MB+ files, bytes, structure, mtimes, overwrite, forced fast path |
+| `test_hash` | xxHash64 known vectors, streaming chunk boundaries, file hashing, mismatch detection |
+| `test_filters` | `*`, `?`, `**`, directory patterns, include/exclude precedence, mirror protection |
+| `test_modes` | verify integration, sync skip/update/resize, mirror pruning and exclusions, move, dry-run |
 | `cli_smoke` | CLI copy, `--no-overwrite`, `--help`, `--version`, bad option handling |
 
 The suite passes under AddressSanitizer + UndefinedBehaviorSanitizer (leak
-detection on) and ThreadSanitizer, and builds warning-free with GCC, Clang and
-MinGW-w64 (Win32 PAL cross-compile).
+detection on) and builds warning-free with GCC, Clang and MinGW-w64 (Win32 PAL
+cross-compile). The container used for local verification cannot start
+ThreadSanitizer (`unexpected memory mapping`), so CI uses ASan+UBSan as the
+sanitizer gate.
 
 CI matrix (`.github/workflows/ci.yml`):
 
@@ -242,7 +318,7 @@ CI matrix (`.github/workflows/ci.yml`):
 ## Roadmap
 
 - Resumable and restartable copies with a journal.
-- Rich metadata (permissions, ACLs, alternate streams) and a mirror mode.
+- Rich metadata (permissions, ACLs, alternate streams).
 - Multi-threaded copy of single large files (strided ranges).
 - A GUI front end built on the progress/control hooks.
 
