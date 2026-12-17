@@ -48,8 +48,11 @@ struct ProgressSnapshot {
     std::string current_file;
     std::uint64_t bytes_copied = 0;
     std::uint64_t total_bytes = 0;   ///< Discovered so far (grows during scan).
+    std::uint64_t bytes_skipped = 0;
     std::uint64_t files_copied = 0;
     std::uint64_t files_total = 0;   ///< Discovered so far.
+    std::uint64_t files_deleted = 0;
+    std::uint64_t files_verified = 0;
     double bytes_per_second = 0.0;
     unsigned active_workers = 0;
     double elapsed_seconds = 0.0;
@@ -78,16 +81,37 @@ struct CopyOptions {
     std::size_t fast_path_threshold = 4u << 20;
     /// Allow copy_file_range / fcopyfile / unbuffered overlapped I/O.
     bool enable_fast_path = true;
+    /// Skip files whose destination has the same size and an equal/newer mtime.
+    bool sync = false;
+    /// sync + delete destination entries absent from the source (filter-aware).
+    bool mirror = false;
+    /// Delete each source file/directory only after its copy succeeds.
+    bool move = false;
+    /// Hash source and destination after each copy and fail on mismatch.
+    bool verify = false;
+    /// Scan, filter and plan without creating, modifying or deleting anything.
+    bool dry_run = false;
+    /// Repeatable exclude globs. Excluded destination entries are preserved by
+    /// mirror mode.
+    std::vector<std::string> excludes;
+    /// Repeatable include globs. A non-empty list is a whitelist; entries not
+    /// matching it are preserved by mirror mode.
+    std::vector<std::string> includes;
 };
 
 struct CopyStats {
+    /// In dry-run mode, copy/delete counters report planned actions.
     std::uint64_t files_copied = 0;
     std::uint64_t files_failed = 0;
-    std::uint64_t files_skipped = 0;
+    std::uint64_t files_skipped = 0;  ///< Filtered, no-overwrite or sync-skipped.
     std::uint64_t dirs_created = 0;
+    std::uint64_t dirs_deleted = 0;   ///< Destination extras removed by mirror.
     std::uint64_t symlinks_copied = 0;
     std::uint64_t symlinks_skipped = 0;
+    std::uint64_t files_deleted = 0;  ///< Mirror extras plus moved source files.
+    std::uint64_t files_verified = 0;
     std::uint64_t bytes_copied = 0;
+    std::uint64_t bytes_skipped = 0;
     std::uint64_t files_total = 0;
     std::uint64_t bytes_total = 0;
     double elapsed_seconds = 0.0;
