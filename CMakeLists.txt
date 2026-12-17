@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.3.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,8 @@ endif()
 
 option(DYNACOPY_STATIC_RUNTIME "Link the C/C++ runtime statically for portability" OFF)
 option(DYNACOPY_BUILD_TESTS "Build the test suite" ON)
+option(DYNACOPY_BUILD_GUI "Build the optional SDL2/Dear ImGui GUI" ON)
+option(DYNACOPY_GUI_FETCH_DEPS "Fetch SDL2/ImGui when system packages are unavailable" ON)
 option(DYNACOPY_WERROR "Treat compiler warnings as errors" OFF)
 
 if(DYNACOPY_STATIC_RUNTIME)
@@ -65,6 +67,17 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(dynacopy PUBLIC Threads::Threads)
 
+# GUI state/controller library: no SDL2, ImGui, or display dependency.
+add_library(dynacopy_gui_model STATIC
+    src/gui/gui_model.cpp
+)
+target_link_libraries(dynacopy_gui_model PUBLIC dynacopy)
+target_include_directories(dynacopy_gui_model PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+dynacopy_apply_warnings(dynacopy_gui_model)
+
 add_executable(dynacopy_cli src/cli/main.cpp)
 set_target_properties(dynacopy_cli PROPERTIES OUTPUT_NAME dynacopy)
 target_link_libraries(dynacopy_cli PRIVATE dynacopy)
@@ -73,12 +86,126 @@ if(WIN32)
 endif()
 dynacopy_apply_warnings(dynacopy_cli)
 
+if(DYNACOPY_BUILD_GUI)
+    find_package(SDL2 CONFIG QUIET)
+    set(DYNACOPY_SDL2_TARGET "")
+    if(TARGET SDL2::SDL2)
+        set(DYNACOPY_SDL2_TARGET SDL2::SDL2)
+    elseif(NOT CMAKE_CROSSCOMPILING AND SDL2_FOUND AND SDL2_LIBRARIES)
+        add_library(dynacopy_sdl2 INTERFACE)
+        if(SDL2_INCLUDE_DIRS)
+            target_include_directories(dynacopy_sdl2 INTERFACE ${SDL2_INCLUDE_DIRS})
+        endif()
+        target_link_libraries(dynacopy_sdl2 INTERFACE ${SDL2_LIBRARIES})
+        set(DYNACOPY_SDL2_TARGET dynacopy_sdl2)
+    else()
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
+            if(SDL2_FOUND)
+                set(DYNACOPY_SDL2_TARGET PkgConfig::SDL2)
+            endif()
+        endif()
+    endif()
+
+    if(NOT DYNACOPY_SDL2_TARGET AND DYNACOPY_GUI_FETCH_DEPS)
+        include(FetchContent)
+        FetchContent_Declare(SDL2
+            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+            GIT_TAG release-2.30.9
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(SDL2)
+        if(TARGET SDL2::SDL2)
+            set(DYNACOPY_SDL2_TARGET SDL2::SDL2)
+        elseif(TARGET SDL2)
+            set(DYNACOPY_SDL2_TARGET SDL2)
+        endif()
+    endif()
+
+    if(NOT DYNACOPY_SDL2_TARGET)
+        message(WARNING
+            "DYNACOPY_BUILD_GUI=ON but SDL2 was not found; building the CLI only. "
+            "Use -DDYNACOPY_BUILD_GUI=OFF for an explicit headless build.")
+        set(DYNACOPY_BUILD_GUI OFF)
+    endif()
+endif()
+
+if(DYNACOPY_BUILD_GUI)
+    find_package(OpenGL QUIET)
+    if(NOT TARGET OpenGL::GL)
+        message(WARNING
+            "DYNACOPY_BUILD_GUI=ON but OpenGL was not found; building the CLI only.")
+        set(DYNACOPY_BUILD_GUI OFF)
+    endif()
+endif()
+
+if(DYNACOPY_BUILD_GUI)
+    include(FetchContent)
+    FetchContent_Declare(imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.90.9
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+
+    add_library(dynacopy_imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
+    )
+    target_include_directories(dynacopy_imgui PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(dynacopy_imgui PUBLIC
+        ${DYNACOPY_SDL2_TARGET}
+        OpenGL::GL
+    )
+    # Third-party code only: never add this suppression to DynaCopy targets.
+    if(MSVC)
+        target_compile_options(dynacopy_imgui PRIVATE /w)
+    else()
+        target_compile_options(dynacopy_imgui PRIVATE -w)
+    endif()
+
+    add_executable(dynacopy_gui
+        src/gui/main.cpp
+        src/gui/folder_picker.cpp
+    )
+    set_target_properties(dynacopy_gui PROPERTIES OUTPUT_NAME dynacopy-gui)
+    target_link_libraries(dynacopy_gui PRIVATE
+        dynacopy_gui_model
+        dynacopy_imgui
+        ${DYNACOPY_SDL2_TARGET}
+        OpenGL::GL
+    )
+    target_compile_definitions(dynacopy_gui PRIVATE SDL_MAIN_HANDLED)
+    if(WIN32)
+        target_link_libraries(dynacopy_gui PRIVATE shell32 ole32)
+    endif()
+    if(APPLE)
+        # Apple marks the compatibility OpenGL framework deprecated; the
+        # OpenGL2 backend is intentionally kept for broad GPU compatibility.
+        target_compile_options(dynacopy_gui PRIVATE -Wno-deprecated-declarations)
+    endif()
+    dynacopy_apply_warnings(dynacopy_gui)
+endif()
+
 include(GNUInstallDirs)
-install(TARGETS dynacopy dynacopy_cli
+install(TARGETS dynacopy dynacopy_gui_model dynacopy_cli
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+if(DYNACOPY_BUILD_GUI)
+    install(TARGETS dynacopy_gui
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
 install(DIRECTORY include/dynacopy DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(DYNACOPY_BUILD_TESTS)
@@ -95,6 +222,7 @@ if(DYNACOPY_BUILD_TESTS)
         test_hash
         test_filters
         test_modes
+        test_view_model
     )
     foreach(test_name IN LISTS DYNACOPY_TESTS)
         add_executable(dynacopy_${test_name} tests/${test_name}.cpp)
@@ -104,6 +232,7 @@ if(DYNACOPY_BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND dynacopy_${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 240)
     endforeach()
+    target_link_libraries(dynacopy_test_view_model PRIVATE dynacopy_gui_model)
 
     add_test(NAME cli_smoke
         COMMAND ${CMAKE_COMMAND}

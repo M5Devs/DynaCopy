@@ -10,6 +10,7 @@
 #include "dynacopy/buffer_pool.h"
 #include "dynacopy/coordinator.h"
 #include "dynacopy/filter.h"
+#include "dynacopy/gui_model.h"
 #include "dynacopy/hash.h"
 #include "dynacopy/platform.h"
 #include "dynacopy/retry.h"
@@ -17,8 +18,8 @@
 #include "dynacopy/types.h"
 
 #define DYNACOPY_VERSION_MAJOR 0
-#define DYNACOPY_VERSION_MINOR 3
+#define DYNACOPY_VERSION_MINOR 4
 #define DYNACOPY_VERSION_PATCH 0
-#define DYNACOPY_VERSION_STRING "0.3.0"
+#define DYNACOPY_VERSION_STRING "0.4.0"
 
 #endif  // DYNACOPY_DYNACOPY_H
