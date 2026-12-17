@@ -169,38 +169,24 @@ int main() {
 
         const std::string dst = pal::path_join(base, "cancelled_active");
         CopyCoordinator coordinator(active_options);
+        coordinator.pause();
         CopyStats stats;
         bool ok = true;
         std::thread worker([&] { ok = coordinator.copy_tree(big_src, dst, stats); });
 
-        bool saw_progress = false;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(10);
-        while (std::chrono::steady_clock::now() < deadline) {
-            const ProgressSnapshot snapshot = coordinator.progress();
-            if (snapshot.bytes_copied > 0) {
-                saw_progress = true;
-                break;
-            }
-            if (coordinator.state() == CopyState::Completed ||
-                coordinator.state() == CopyState::Failed) {
-                break;
-            }
+        while (std::chrono::steady_clock::now() < deadline &&
+               coordinator.state() != CopyState::Paused) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (saw_progress) {
-            coordinator.cancel();
-        }
+        CHECK(coordinator.state() == CopyState::Paused);
+        coordinator.cancel();
         worker.join();
 
-        if (saw_progress) {
-            CHECK(!ok);
-            CHECK(stats.cancelled);
-            CHECK(coordinator.state() == CopyState::Cancelled);
-        } else {
-            CHECK(ok);
-            CHECK(coordinator.state() == CopyState::Completed);
-        }
+        CHECK(!ok);
+        CHECK(stats.cancelled);
+        CHECK(coordinator.state() == CopyState::Cancelled);
     }
 
     dctest::remove_tree(base);
