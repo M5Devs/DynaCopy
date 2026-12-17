@@ -51,11 +51,22 @@
 #endif
 
 #if defined(__APPLE__)
-#define DC_STAT_ATIM(st) ((st).st_atimespec)
-#define DC_STAT_MTIM(st) ((st).st_mtimespec)
+#if defined(_POSIX_C_SOURCE) && !defined(_DARWIN_C_SOURCE)
+#define DC_STAT_ATIME_SEC(st) ((st).st_atime)
+#define DC_STAT_ATIME_NSEC(st) ((st).st_atimensec)
+#define DC_STAT_MTIME_SEC(st) ((st).st_mtime)
+#define DC_STAT_MTIME_NSEC(st) ((st).st_mtimensec)
 #else
-#define DC_STAT_ATIM(st) ((st).st_atim)
-#define DC_STAT_MTIM(st) ((st).st_mtim)
+#define DC_STAT_ATIME_SEC(st) ((st).st_atimespec.tv_sec)
+#define DC_STAT_ATIME_NSEC(st) ((st).st_atimespec.tv_nsec)
+#define DC_STAT_MTIME_SEC(st) ((st).st_mtimespec.tv_sec)
+#define DC_STAT_MTIME_NSEC(st) ((st).st_mtimespec.tv_nsec)
+#endif
+#else
+#define DC_STAT_ATIME_SEC(st) ((st).st_atim.tv_sec)
+#define DC_STAT_ATIME_NSEC(st) ((st).st_atim.tv_nsec)
+#define DC_STAT_MTIME_SEC(st) ((st).st_mtim.tv_sec)
+#define DC_STAT_MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
 #endif
 
 namespace dynacopy {
@@ -86,10 +97,10 @@ void fill_entry(const std::string& name, const struct stat& st, DirEntry& out) {
     out.name = name;
     out.type = file_type_from_mode(st.st_mode);
     out.size = st.st_size < 0 ? 0 : static_cast<std::uint64_t>(st.st_size);
-    out.atime_sec = static_cast<std::int64_t>(DC_STAT_ATIM(st).tv_sec);
-    out.atime_nsec = static_cast<std::uint32_t>(DC_STAT_ATIM(st).tv_nsec);
-    out.mtime_sec = static_cast<std::int64_t>(DC_STAT_MTIM(st).tv_sec);
-    out.mtime_nsec = static_cast<std::uint32_t>(DC_STAT_MTIM(st).tv_nsec);
+    out.atime_sec = static_cast<std::int64_t>(DC_STAT_ATIME_SEC(st));
+    out.atime_nsec = static_cast<std::uint32_t>(DC_STAT_ATIME_NSEC(st));
+    out.mtime_sec = static_cast<std::int64_t>(DC_STAT_MTIME_SEC(st));
+    out.mtime_nsec = static_cast<std::uint32_t>(DC_STAT_MTIME_NSEC(st));
     out.read_only = (st.st_mode & S_IWUSR) == 0;
     out.hidden = !name.empty() && name[0] == '.';
 }

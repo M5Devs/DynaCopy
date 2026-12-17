@@ -1,0 +1,8 @@
+LIBRARY dynacopy_shell
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow
+    DllRegisterServer
+    DllUnregisterServer
+    DynaCopyRegisterServer
+    DynaCopyUnregisterServer
