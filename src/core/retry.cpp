@@ -42,7 +42,8 @@ bool run_with_retries(const RetryPolicy& policy,
                       const std::function<bool(Error&)>& operation,
                       const std::function<bool()>& should_cancel,
                       const std::function<bool()>& pause_gate,
-                      Error& last_error) {
+                      Error& last_error,
+                      const RetryCallback& on_retry) {
     const std::uint64_t attempts =
         static_cast<std::uint64_t>(policy.retries) + 1;
     last_error.clear();
@@ -65,6 +66,9 @@ bool run_with_retries(const RetryPolicy& policy,
         }
         if (attempt + 1 >= attempts) {
             return false;
+        }
+        if (on_retry) {
+            on_retry(static_cast<unsigned>(attempt + 1), err);
         }
         if (!interruptible_wait(policy.wait_ms, should_cancel, pause_gate)) {
             last_error.code = ErrorCode::Cancelled;

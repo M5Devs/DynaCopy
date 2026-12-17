@@ -35,10 +35,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install build tools and GUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build
+          sudo apt-get install -y ninja-build libsdl2-dev libgl1-mesa-dev
 
       - name: Configure
         env:
@@ -48,17 +48,22 @@ jobs:
           if [ "${{ matrix.sanitizers }}" = "off" ]; then
             cmake -S . -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
-              -DDYNACOPY_WERROR=ON
+              -DDYNACOPY_WERROR=ON \
+              -DDYNACOPY_BUILD_GUI=ON
           else
             cmake -S . -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Debug \
               -DDYNACOPY_WERROR=ON \
+              -DDYNACOPY_BUILD_GUI=ON \
               -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizers }} -fno-omit-frame-pointer" \
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=${{ matrix.sanitizers }}"
           fi
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: Verify GUI binary
+        run: test -x build/dynacopy-gui
 
       - name: Test
         env:
@@ -73,10 +78,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -S . -B build -A x64 -DDYNACOPY_WERROR=ON
+        run: cmake -S . -B build -A x64 -DDYNACOPY_WERROR=ON -DDYNACOPY_BUILD_GUI=ON
 
       - name: Build
         run: cmake --build build --config Release --parallel
+
+      - name: Verify GUI binary
+        shell: pwsh
+        run: |
+          if (!(Test-Path build\Release\dynacopy-gui.exe)) {
+            throw "dynacopy-gui.exe was not built"
+          }
 
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
@@ -87,11 +99,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install SDL2
+        run: brew install sdl2
+
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDYNACOPY_WERROR=ON
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDYNACOPY_WERROR=ON \
+            -DDYNACOPY_BUILD_GUI=ON \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix sdl2)"
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: Verify GUI binary
+        run: test -x build/dynacopy-gui
 
       - name: Test
         run: ctest --test-dir build --output-on-failure

@@ -46,11 +46,15 @@ inline const char* to_string(CopyState state) {
 struct ProgressSnapshot {
     CopyState state = CopyState::Idle;
     std::string current_file;
+    std::uint64_t current_file_bytes = 0;
+    std::uint64_t current_file_size = 0;
     std::uint64_t bytes_copied = 0;
     std::uint64_t total_bytes = 0;   ///< Discovered so far (grows during scan).
     std::uint64_t bytes_skipped = 0;
     std::uint64_t files_copied = 0;
     std::uint64_t files_total = 0;   ///< Discovered so far.
+    std::uint64_t files_skipped = 0;
+    std::uint64_t files_failed = 0;
     std::uint64_t files_deleted = 0;
     std::uint64_t files_verified = 0;
     double bytes_per_second = 0.0;
@@ -59,6 +63,27 @@ struct ProgressSnapshot {
 };
 
 using ProgressCallback = std::function<void(const ProgressSnapshot&)>;
+
+/// Fine-grained transfer events for a GUI log drawer. Events may be emitted
+/// from worker threads; callbacks must be thread-safe.
+enum class CopyEventType {
+    Copied,
+    Skipped,
+    Failed,
+    Verified,
+    Deleted,
+    Moved,
+    Retry,
+    Error
+};
+
+struct CopyEvent {
+    CopyEventType type = CopyEventType::Error;
+    std::string path;
+    std::string message;
+};
+
+using CopyEventCallback = std::function<void(const CopyEvent&)>;
 
 struct CopyOptions {
     /// Worker threads. 0 selects hardware concurrency.
@@ -97,6 +122,9 @@ struct CopyOptions {
     /// Repeatable include globs. A non-empty list is a whitelist; entries not
     /// matching it are preserved by mirror mode.
     std::vector<std::string> includes;
+    /// Optional fine-grained event sink for GUI logs. Called from worker and
+    /// scanning threads; keep the callback thread-safe and non-blocking.
+    CopyEventCallback event_callback;
 };
 
 struct CopyStats {

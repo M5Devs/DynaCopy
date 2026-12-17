@@ -6,10 +6,12 @@ heavy external dependencies and native I/O on every platform.
 
 Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
 
-> **Status: Milestone 3 (Robocopy parity).** The native PAL, aligned buffer
+> **Status: Milestone 4 (interactive GUI).** The native PAL, aligned buffer
 > pool, thread pool, platform fast paths, retry policy, symlink policies,
 > pause/resume/cancel control, xxHash64 verification, sync/mirror/move modes,
-> glob filtering, dry-run planning and cross-platform CI are in place.
+> glob filtering, dry-run planning and cross-platform CI are in place. The
+> optional `dynacopy-gui` executable adds a SuperCopier-style dashboard with
+> drag-and-drop paths, live throughput graphs and interactive transfer control.
 
 ---
 
@@ -44,10 +46,19 @@ Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
   Windows. Dereference mode uses ancestor-based cycle detection so directory
   loops terminate without skipping legitimate duplicate links.
 - **Engine control hooks** — thread-safe `pause()`, `resume()` and `cancel()`
-  plus a `ProgressSnapshot` (current file, bytes, totals, B/s, active workers,
-  deleted/verified counters, state) and a `ProgressCallback` for future GUI
-  front ends. Progress accounting uses atomics; the hot I/O path never takes a
-  progress lock.
+  plus a `ProgressSnapshot` (current file and per-file progress, bytes, totals,
+  B/s, active workers, skipped/failed/deleted/verified counters, state), a
+  `ProgressCallback`, and an optional `CopyEventCallback` for per-file GUI logs.
+  Progress accounting uses atomics; the hot I/O path never takes a progress
+  lock.
+- **Interactive GUI** — optional `dynacopy-gui` built with SDL2 + Dear ImGui
+  (OpenGL2 backend) and driven by the same `libdynacopy` coordinator. Source and
+  destination cards support typing, native/lightweight folder pickers and
+  drag-and-drop. The collapsible options panel exposes every M3 mode and flag;
+  the dashboard has overall and current-file progress, a rolling 60-second
+  MiB/s graph, ETA and live counters; Start/Pause/Resume/Cancel map directly to
+  the engine control API; the log drawer receives copied/skipped/failed/
+  verified/retry/mirror events in real time.
 - **Parallel copy engine** — a fixed thread pool drains per-file tasks through
   a 4096-byte aligned, reusable buffer pool.
 - **Fast verification** — in-tree, dependency-free xxHash64 hashes the source
@@ -76,7 +87,8 @@ include/dynacopy/      Public headers for libdynacopy
   retry.h              RetryPolicy and interruptible wait helpers
   hash.h               XxHash64, hash_file, verify_files
   filter.h             GlobMatcher and include/exclude PathFilter
-  coordinator.h        CopyOptions, CopyStats, CopyCoordinator, progress
+  coordinator.h        CopyOptions, CopyStats, CopyCoordinator, progress/events
+  gui_model.h          Headless TransferViewModel + GuiController
   dynacopy.h           Umbrella header
 src/core/              Copy engine
   buffer_pool.cpp
@@ -89,6 +101,7 @@ src/platform/
   win32/win32_fs.cpp   Win32 PAL implementation
   posix/posix_fs.cpp   POSIX PAL implementation
 src/cli/main.cpp       dynacopy executable
+src/gui/               GUI model/controller + SDL2/ImGui front end
 tests/                 Unit + integration tests (CTest)
 .github/workflows/     CI matrix
 ```
@@ -96,19 +109,31 @@ tests/                 Unit + integration tests (CTest)
 ## Building
 
 Requirements: CMake ≥ 3.15 and a C++17 compiler. Ninja is recommended but not
-required.
+required. The GUI additionally needs SDL2 and OpenGL headers; if system SDL2 is
+not found CMake can fetch SDL2 and Dear ImGui via `FetchContent` (network
+access required). A headless CLI-only build needs no GUI dependencies:
 
 ```sh
+# Full build: CLI + GUI (system SDL2, or FetchContent fallback)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
+# Explicit headless / dependency-free build
+cmake -S . -B build-headless -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DDYNACOPY_BUILD_GUI=OFF
 ```
+
+On Debian/Ubuntu the GUI dependencies are `libsdl2-dev` and
+`libgl1-mesa-dev`; on macOS `brew install sdl2`.
 
 Useful CMake options:
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `DYNACOPY_BUILD_TESTS` | `ON` | Build the test suite. |
+| `DYNACOPY_BUILD_GUI` | `ON` | Build `dynacopy-gui` (SDL2 + Dear ImGui). Set `OFF` for a dependency-free CLI build. |
+| `DYNACOPY_GUI_FETCH_DEPS` | `ON` | Fetch SDL2/ImGui when system packages are unavailable. |
 | `DYNACOPY_WERROR` | `OFF` | Treat warnings as errors (`-Werror` / `/WX`). |
 | `DYNACOPY_STATIC_RUNTIME` | `OFF` | Link the C/C++ runtime statically for portable binaries (`/MT`, `-static-libstdc++ -static-libgcc`). |
 
@@ -167,6 +192,34 @@ Exit codes: `0` success, `1` one or more files failed, `2` usage error,
 `Ctrl+C` sets a flag in the signal handler; a lightweight watcher translates it
 into `CopyCoordinator::cancel()`, so the engine stops between chunks, removes
 partial files and exits cleanly.
+
+## GUI
+
+`dynacopy-gui [source] [destination]` opens the interactive front end. It links
+against the same `libdynacopy` engine as the CLI; the headless
+`TransferViewModel` / `GuiController` layer contains all state, formatting and
+option mapping and is covered by CTest without a display.
+
+Features:
+
+- **Source and destination cards** with text entry, native/lightweight folder
+  pickers (`Browse`) and drag-and-drop. Dropping onto the source card fills the
+  source; dropping onto the destination card fills the destination.
+- **Mode & Options** (collapsible): Standard copy, Sync, Mirror, Move; Verify
+  (xxHash64), Preserve times, No overwrite, Dry run; thread/retry sliders;
+  symlink policy; include/exclude glob editors.
+- **Live dashboard**: overall progress, current-file progress/name, elapsed,
+  ETA, current MiB/s, workers, and copied/skipped/failed/verified counters.
+- **Rolling 60-second throughput graph** rendered directly with Dear ImGui draw
+  lists (no plotting dependency).
+- **Start / Pause / Resume / Cancel** wired to `CopyCoordinator`'s thread-safe
+  control API.
+- **Details / Log drawer** showing per-file copied, skipped, failed, verified,
+  retry, moved and mirror-deleted events as they happen.
+
+The GUI target is separate from `libdynacopy`; GUI dependencies never leak into
+the CLI or library build. Third-party warning suppression is applied only to
+the ImGui target, never to DynaCopy code.
 
 ## Copy behaviour
 
@@ -238,10 +291,17 @@ options.includes = {};  // non-empty = whitelist
 dynacopy::CopyCoordinator coordinator(options);
 coordinator.set_progress_callback([](const dynacopy::ProgressSnapshot& s) {
     // Called from a reporter thread ~10x/second and once at the end.
-    // s.state, s.current_file, s.bytes_copied, s.total_bytes, s.bytes_skipped,
-    // s.files_copied, s.files_total, s.files_deleted, s.files_verified,
-    // s.bytes_per_second, s.active_workers, s.elapsed_seconds
+    // s.state, s.current_file, s.current_file_bytes, s.current_file_size,
+    // s.bytes_copied, s.total_bytes, s.bytes_skipped, s.files_copied,
+    // s.files_total, s.files_skipped, s.files_failed, s.files_deleted,
+    // s.files_verified, s.bytes_per_second, s.active_workers,
+    // s.elapsed_seconds
 });
+
+options.event_callback = [](const dynacopy::CopyEvent& event) {
+    // Called from scanning/worker threads; keep it thread-safe and fast.
+    // event.type: Copied, Skipped, Failed, Verified, Deleted, Moved, Retry, Error
+};
 
 coordinator.pause();   // workers block before their next chunk
 coordinator.resume();
@@ -250,7 +310,8 @@ coordinator.cancel();  // copy_tree() returns false; state becomes Cancelled
 
 `CopyStats` exposes the final counters, including `files_deleted`,
 `dirs_deleted`, `files_verified`, `bytes_skipped`, `files_total` and
-`bytes_total`, plus the collected error messages.
+`bytes_total`, plus the collected error messages. `CopyOptions::event_callback`
+provides fine-grained events for GUI log drawers.
 
 `pause()` requested before `copy_tree()` starts the copy paused. `progress()`
 can be polled from any thread; counters are atomics and only the current file
@@ -258,7 +319,7 @@ name takes a short mutex.
 
 ## Testing and CI
 
-The CTest suite contains twelve tests:
+The CTest suite contains thirteen tests:
 
 | Test | Covers |
 | --- | --- |
@@ -273,6 +334,7 @@ The CTest suite contains twelve tests:
 | `test_hash` | xxHash64 known vectors, streaming chunk boundaries, file hashing, mismatch detection |
 | `test_filters` | `*`, `?`, `**`, directory patterns, include/exclude precedence, mirror protection |
 | `test_modes` | verify integration, sync skip/update/resize, mirror pruning and exclusions, move, dry-run |
+| `test_view_model` | GUI settings-to-options mapping, 60s speed ring buffer, ETA/progress, state transitions, log truncation, headless controller copy |
 | `cli_smoke` | CLI copy, `--no-overwrite`, `--help`, `--version`, bad option handling |
 
 The suite passes under AddressSanitizer + UndefinedBehaviorSanitizer (leak
@@ -283,9 +345,12 @@ sanitizer gate.
 
 CI matrix (`.github/workflows/ci.yml`):
 
-- `ubuntu-latest`: GCC Release, Clang Release, GCC ASan+UBSan.
-- `windows-latest`: MSVC Release with `-DDYNACOPY_WERROR=ON`.
-- `macos-latest`: AppleClang Release.
+- `ubuntu-latest`: GCC Release, Clang Release, GCC ASan+UBSan; installs
+  `libsdl2-dev`/`libgl1-mesa-dev` and verifies `dynacopy-gui` is built.
+- `windows-latest`: MSVC Release with `-DDYNACOPY_WERROR=ON`; fetches SDL2 and
+  Dear ImGui and verifies `dynacopy-gui.exe`.
+- `macos-latest`: AppleClang Release; installs SDL2 via Homebrew and verifies
+  `dynacopy-gui`.
 
 ## Platform notes
 
@@ -320,7 +385,8 @@ CI matrix (`.github/workflows/ci.yml`):
 - Resumable and restartable copies with a journal.
 - Rich metadata (permissions, ACLs, alternate streams).
 - Multi-threaded copy of single large files (strided ranges).
-- A GUI front end built on the progress/control hooks.
+- GUI polish: native file (not just folder) source selection, themes, and
+  persisted settings.
 
 ## License
 

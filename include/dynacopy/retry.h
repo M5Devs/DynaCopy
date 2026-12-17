@@ -27,6 +27,10 @@ bool interruptible_wait(unsigned ms,
                         const std::function<bool()>& should_cancel,
                         const std::function<bool()>& pause_gate);
 
+/// Called before a transient failure is retried. @p attempt is the 1-based
+/// number of the failed attempt.
+using RetryCallback = std::function<void(unsigned attempt, const Error& error)>;
+
 /// Runs @p operation up to (retries + 1) times while it fails with a transient
 /// error (ErrorCode::Busy). Returns true on success; on final failure
 /// @p last_error holds the most recent error. Cancellation short-circuits.
@@ -34,7 +38,8 @@ bool run_with_retries(const RetryPolicy& policy,
                       const std::function<bool(Error&)>& operation,
                       const std::function<bool()>& should_cancel,
                       const std::function<bool()>& pause_gate,
-                      Error& last_error);
+                      Error& last_error,
+                      const RetryCallback& on_retry = RetryCallback{});
 
 }  // namespace dynacopy
 
