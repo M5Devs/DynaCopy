@@ -6,12 +6,15 @@ heavy external dependencies and native I/O on every platform.
 
 Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
 
-> **Status: Milestone 4 (interactive GUI).** The native PAL, aligned buffer
-> pool, thread pool, platform fast paths, retry policy, symlink policies,
+> **Status: Milestone 5 (native shell integration).** The native PAL, aligned
+> buffer pool, thread pool, platform fast paths, retry policy, symlink policies,
 > pause/resume/cancel control, xxHash64 verification, sync/mirror/move modes,
-> glob filtering, dry-run planning and cross-platform CI are in place. The
-> optional `dynacopy-gui` executable adds a SuperCopier-style dashboard with
-> drag-and-drop paths, live throughput graphs and interactive transfer control.
+> glob filtering, dry-run planning, cross-platform CI and the interactive
+> `dynacopy-gui` dashboard are in place. Milestone 5 adds multi-source batch
+> launches, per-user Windows Explorer / Linux file-manager / macOS Services
+> integration, and an opt-in clipboard agent (`dynacopy-agent`) that can paste
+> with DynaCopy when the user presses Ctrl+V in Explorer or uses the Linux
+> shortcut helper.
 
 ---
 
@@ -51,6 +54,17 @@ Licensed under the **GNU General Public License v3.0** (see `LICENSE`).
   `ProgressCallback`, and an optional `CopyEventCallback` for per-file GUI logs.
   Progress accounting uses atomics; the hot I/O path never takes a progress
   lock.
+- **Native shell integration** — `dynacopy-integrate` installs/removes a pure
+  COM `IShellExtInit`/`IContextMenu` Explorer extension (`dynacopy_shell.dll`)
+  plus a Send To shortcut on Windows; KDE/Dolphin service menus, Nautilus,
+  Nemo and Caja scripts, a Thunar custom-action snippet and optional shell
+  helpers on Linux; and Finder Services/AppleScript launchers on macOS. The
+  optional `dynacopy-agent` reads `CF_HDROP` + `CFSTR_PREFERREDDROPEFFECT`
+  (Ctrl+C vs Ctrl+X) on Windows and uses a documented clipboard watcher /
+  `dynacopy-paste-active` shortcut on Linux. No explorer.exe injection.
+- **Multi-source batch launches** — `libdynacopy`, `dynacopy-gui` and the shell
+  launchers accept a list of selected paths and preserve each top-level
+  folder/file name in the destination, the standard file-manager copy pattern.
 - **Interactive GUI** — optional `dynacopy-gui` built with SDL2 + Dear ImGui
   (OpenGL2 backend) and driven by the same `libdynacopy` coordinator. Source and
   destination cards support typing, native/lightweight folder pickers and
@@ -88,7 +102,9 @@ include/dynacopy/      Public headers for libdynacopy
   hash.h               XxHash64, hash_file, verify_files
   filter.h             GlobMatcher and include/exclude PathFilter
   coordinator.h        CopyOptions, CopyStats, CopyCoordinator, progress/events
-  gui_model.h          Headless TransferViewModel + GuiController
+  gui_model.h          Headless TransferViewModel + GuiController + launch args
+  clipboard.h          Clipboard file-list parser / native reader
+  integration.h        Shell installer, uninstaller and status API
   dynacopy.h           Umbrella header
 src/core/              Copy engine
   buffer_pool.cpp
@@ -102,6 +118,11 @@ src/platform/
   posix/posix_fs.cpp   POSIX PAL implementation
 src/cli/main.cpp       dynacopy executable
 src/gui/               GUI model/controller + SDL2/ImGui front end
+src/integration/       Installer, clipboard readers, launcher, paste helper,
+                       POSIX clipboard watcher, Win32 Ctrl+V agent
+  win32/shell_extension.cpp  Pure COM IShellExtInit/IContextMenu DLL
+  win32/integration_win32.cpp Registry + Send To installer
+  posix/integration_posix.cpp KDE/Nautilus/Nemo/Caja/Thunar + macOS Services
 tests/                 Unit + integration tests (CTest)
 .github/workflows/     CI matrix
 ```
@@ -134,6 +155,7 @@ Useful CMake options:
 | `DYNACOPY_BUILD_TESTS` | `ON` | Build the test suite. |
 | `DYNACOPY_BUILD_GUI` | `ON` | Build `dynacopy-gui` (SDL2 + Dear ImGui). Set `OFF` for a dependency-free CLI build. |
 | `DYNACOPY_GUI_FETCH_DEPS` | `ON` | Fetch SDL2/ImGui when system packages are unavailable. |
+| `DYNACOPY_BUILD_INTEGRATION` | `ON` | Build `dynacopy-integrate`, `dynacopy-paste`, `dynacopy-agent` and the Windows COM shell DLL. |
 | `DYNACOPY_WERROR` | `OFF` | Treat warnings as errors (`-Werror` / `/WX`). |
 | `DYNACOPY_STATIC_RUNTIME` | `OFF` | Link the C/C++ runtime statically for portable binaries (`/MT`, `-static-libstdc++ -static-libgcc`). |
 
@@ -174,6 +196,13 @@ dynacopy src dst --move --verify
 
 # Paths that begin with '-' can be passed after a '--' terminator
 dynacopy -- -source -destination
+
+# Multi-source file-manager style launch: preserves src1/, src2/ and file.txt
+dynacopy-gui --mode copy --auto-start --src /path/src1 /path/src2 /path/file.txt --dst /path/dst
+
+# Clipboard helper and optional agent
+dynacopy-paste --dst /path/dst
+dynacopy-agent --once
 ```
 
 Example summary:
@@ -193,18 +222,65 @@ Exit codes: `0` success, `1` one or more files failed, `2` usage error,
 into `CopyCoordinator::cancel()`, so the engine stops between chunks, removes
 partial files and exits cleanly.
 
+## Shell integration and clipboard agent
+
+Install per-user integration with:
+
+```sh
+# Linux: KDE/Dolphin service menu, Nautilus/Nemo/Caja scripts, Thunar snippet
+dynacopy-integrate install --make-default
+
+# Optional dcp/dmv shell functions
+dynacopy-integrate install --shell-aliases
+dynacopy-integrate shell-aliases
+
+# Opt-in clipboard agent (autostart entry / LaunchAgent)
+dynacopy-integrate install --intercept-paste
+
+# Windows: COM context menu + Send To shortcut (HKCU by default)
+dynacopy-integrate install --make-default --intercept-paste
+
+# Machine-wide Windows registration (needs elevation)
+dynacopy-integrate install --system
+
+dynacopy-integrate status
+dynacopy-integrate uninstall
+```
+
+On Windows the context menu offers **Copy with DynaCopy...**,
+**Move with DynaCopy...**, **DynaCopy Here**, **DynaMove Here** and
+**Paste with DynaCopy**. The `dynacopy_shell.dll` extension is pure Win32/COM
+(`IShellExtInit` + `IContextMenu`, `DllRegisterServer`, `DllUnregisterServer`);
+it does not inject into Explorer. `dynacopy-agent` is a separate opt-in tray
+process with a `WH_KEYBOARD_LL` hook: it only swallows Ctrl+V when the
+foreground window is Explorer/Desktop and `CF_HDROP` is present, then launches
+`dynacopy-gui` into the active folder. It reads
+`CFSTR_PREFERREDDROPEFFECT` so Ctrl+X becomes a move and clears the clipboard
+after a successful launch. Linux cannot portably hook the global keyboard, so
+the agent watches the X11/Wayland clipboard (or you can bind
+`dynacopy-paste-active --dst "$PWD"` to a desktop shortcut). `dynacopy-paste`
+reads GNOME `x-special/gnome-copied-files`, KDE
+`application/x-kde-cutselection`, `text/uri-list`, and Windows `CF_HDROP`.
+
 ## GUI
 
-`dynacopy-gui [source] [destination]` opens the interactive front end. It links
+`dynacopy-gui [--src <paths...>] [--dst <directory>] [--mode copy|move|sync|mirror] [--auto-start]`
+opens the interactive front end. The legacy positional form
+`dynacopy-gui [source] [destination]` is still accepted. The source card accepts
+one path per line and multiple drag-and-drop items; file-manager integrations
+launch it with the selected batch and `--auto-start` when a destination is
+already known. It links
 against the same `libdynacopy` engine as the CLI; the headless
 `TransferViewModel` / `GuiController` layer contains all state, formatting and
 option mapping and is covered by CTest without a display.
 
 Features:
 
-- **Source and destination cards** with text entry, native/lightweight folder
-  pickers (`Browse`) and drag-and-drop. Dropping onto the source card fills the
-  source; dropping onto the destination card fills the destination.
+- **Source and destination cards** with multi-line source entry (one path per
+  line), add-folder buttons, native/lightweight folder pickers and drag-and-drop.
+  Dropping onto the source card appends a source; dropping onto the destination
+  card fills the destination. Batch launches preserve each selected top-level
+  folder/file name.
 - **Mode & Options** (collapsible): Standard copy, Sync, Mirror, Move; Verify
   (xxHash64), Preserve times, No overwrite, Dry run; thread/retry sliders;
   symlink policy; include/exclude glob editors.

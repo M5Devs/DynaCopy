@@ -35,6 +35,8 @@ namespace dynacopy {
 struct CopyCoordinator::Control {
     std::atomic<CopyState> state{CopyState::Idle};
     std::atomic<bool> cancel{false};
+    // copy_paths() keeps the public state Running between per-source trees.
+    std::atomic<bool> batch_active{false};
 
     std::mutex pause_mutex;
     std::condition_variable pause_cv;
@@ -389,7 +391,8 @@ bool CopyCoordinator::copy_tree(const std::string& source,
         }
         {
             std::lock_guard<std::mutex> lock(control_->pause_mutex);
-            control_->state.store(CopyState::Failed);
+            control_->state.store(control_->batch_active.load() ? CopyState::Running
+                                                               : CopyState::Failed);
         }
         return false;
     };
@@ -398,8 +401,28 @@ bool CopyCoordinator::copy_tree(const std::string& source,
         return fail_early("invalid source or destination path");
     }
 
-    if (!pal::is_directory(src_root)) {
-        return fail_early("source is not a directory: " + src_root);
+    DirEntry source_root_info;
+    Error source_info_err;
+    if (!pal::get_file_info(src_root, source_root_info, source_info_err)) {
+        return fail_early(source_info_err.message.empty() ? src_root
+                                                          : source_info_err.message);
+    }
+    if (source_root_info.type == FileType::Regular ||
+        source_root_info.type == FileType::Symlink) {
+        const bool ok = copy_single_file(src_root, dst_root, source_root_info, stats);
+        {
+            std::lock_guard<std::mutex> lock(control_->pause_mutex);
+            const bool cancelled = control_->cancel.load();
+            control_->state.store(
+                cancelled ? CopyState::Cancelled
+                          : (control_->batch_active.load()
+                                 ? CopyState::Running
+                                 : (ok ? CopyState::Completed : CopyState::Failed)));
+        }
+        return ok;
+    }
+    if (source_root_info.type != FileType::Directory) {
+        return fail_early("source is not a file or directory: " + src_root);
     }
     if (src_root == dst_root || is_within(dst_root, src_root)) {
         return fail_early("destination must not be the source or inside it: " + dst_root);
@@ -497,15 +520,11 @@ bool CopyCoordinator::copy_tree(const std::string& source,
         source_directories.push_back(src_root);
     }
 
-    DirEntry root_info;
-    Error root_err;
-    if (!dry_run && pal::get_file_info(src_root, root_info, root_err)) {
-        if (options_.preserve_timestamps) {
-            DirectoryTimestamp record;
-            record.path = dst_root;
-            record.times = FileTimes::from_entry(root_info);
-            directory_times.push_back(std::move(record));
-        }
+    if (!dry_run && options_.preserve_timestamps) {
+        DirectoryTimestamp record;
+        record.path = dst_root;
+        record.times = FileTimes::from_entry(source_root_info);
+        directory_times.push_back(std::move(record));
     }
 
     ProgressCallback callback;
@@ -1262,7 +1281,11 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     }
     {
         std::lock_guard<std::mutex> lock(control_->pause_mutex);
-        control_->state.store(final_state);
+        if (control_->batch_active.load() && final_state != CopyState::Cancelled) {
+            control_->state.store(CopyState::Running);
+        } else {
+            control_->state.store(final_state);
+        }
     }
     populate_stats(shared, elapsed, stats);
     stats.cancelled = was_cancelled;
@@ -1278,6 +1301,417 @@ bool CopyCoordinator::copy_tree(const std::string& source,
 
     unwind_guard.active = false;
     return final_state == CopyState::Completed;
+}
+
+bool CopyCoordinator::copy_single_file(const std::string& source,
+                                       const std::string& destination,
+                                       const DirEntry& source_info,
+                                       CopyStats& stats) {
+    const bool dry_run = options_.dry_run;
+    const bool sync_mode = options_.sync || options_.mirror;
+    const auto started = control_->started;
+
+    auto finish = [this, &stats, started](bool success) {
+        const bool cancelled = control_->cancel.load();
+        const auto finished = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(control_->current_mutex);
+            control_->finished = finished;
+            control_->current_file.clear();
+            control_->current_file_bytes.store(0, std::memory_order_relaxed);
+            control_->current_file_size.store(0, std::memory_order_relaxed);
+        }
+        stats.cancelled = cancelled;
+        stats.elapsed_seconds =
+            std::chrono::duration<double>(finished - started).count();
+        stats.files_total = control_->files_total.load(std::memory_order_relaxed);
+        stats.bytes_total = control_->total_bytes.load(std::memory_order_relaxed);
+        return success && !cancelled;
+    };
+
+    auto emit = [this](CopyEventType type, const std::string& path,
+                       const std::string& message) {
+        if (!options_.event_callback) {
+            return;
+        }
+        try {
+            options_.event_callback(CopyEvent{type, path, message});
+        } catch (...) {
+        }
+    };
+
+    auto fail = [this, &stats, &finish](const std::string& message) {
+        stats.errors.push_back(message);
+        control_->files_failed.fetch_add(1, std::memory_order_relaxed);
+        return finish(false);
+    };
+
+    if (source.empty() || destination.empty()) {
+        return fail("invalid source or destination path");
+    }
+
+    std::string target = destination;
+    DirEntry destination_info;
+    Error destination_err;
+    if (pal::get_file_info(destination, destination_info, destination_err) &&
+        destination_info.type == FileType::Directory) {
+        target = pal::path_join(destination, pal::path_filename(source));
+    }
+    target = pal::absolute_path(target);
+    if (target == source) {
+        return fail("source and destination are the same file: " + target);
+    }
+
+    DirEntry effective_info = source_info;
+    if (source_info.type == FileType::Symlink) {
+        if (options_.symlinks == SymlinkPolicy::Skip) {
+            stats.symlinks_skipped++;
+            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(source_info.size,
+                                               std::memory_order_relaxed);
+            emit(CopyEventType::Skipped, source, "symlink skipped");
+            return finish(true);
+        }
+        if (options_.symlinks == SymlinkPolicy::Dereference) {
+            Error follow_err;
+            if (!pal::get_file_info_follow(source, effective_info, follow_err)) {
+                return fail(follow_err.message.empty() ? source : follow_err.message);
+            }
+            if (effective_info.type != FileType::Regular) {
+                return fail("top-level symlink does not resolve to a regular file: " +
+                            source);
+            }
+        }
+    }
+
+    control_->files_total.fetch_add(1, std::memory_order_relaxed);
+    control_->total_bytes.fetch_add(effective_info.size, std::memory_order_relaxed);
+
+    const std::string target_parent = pal::path_parent(target);
+    if (!target_parent.empty() && target_parent != target) {
+        const bool parent_existed = pal::path_exists(target_parent);
+        if (!dry_run) {
+            Error parent_err;
+            if (!pal::create_directories(target_parent, parent_err)) {
+                return fail(parent_err.message.empty() ? target_parent
+                                                       : parent_err.message);
+            }
+            if (!parent_existed) {
+                stats.dirs_created++;
+            }
+        }
+    }
+
+    if (!options_.overwrite && pal::path_exists(target)) {
+        stats.files_skipped++;
+        stats.bytes_skipped += effective_info.size;
+        control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
+        control_->bytes_skipped.fetch_add(effective_info.size,
+                                           std::memory_order_relaxed);
+        emit(CopyEventType::Skipped, source, "destination exists");
+        return finish(true);
+    }
+    if (sync_mode && sync_skip_candidate(target, effective_info)) {
+        stats.files_skipped++;
+        stats.bytes_skipped += effective_info.size;
+        control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
+        control_->bytes_skipped.fetch_add(effective_info.size,
+                                           std::memory_order_relaxed);
+        emit(CopyEventType::Skipped, source, "up to date");
+        return finish(true);
+    }
+
+    if (source_info.type == FileType::Symlink &&
+        options_.symlinks == SymlinkPolicy::CopyLink) {
+        if (dry_run) {
+            stats.symlinks_copied++;
+            emit(CopyEventType::Copied, target, "planned symlink");
+            return finish(true);
+        }
+        if (options_.overwrite && pal::path_exists(target)) {
+            Error remove_err;
+            if (!pal::remove_file(target, remove_err)) {
+                Error dir_err;
+                pal::remove_directory(target, dir_err);
+            }
+        }
+        std::string link_target;
+        Error read_err;
+        if (!pal::read_symlink(source, link_target, read_err)) {
+            return fail(read_err.message.empty() ? source : read_err.message);
+        }
+        bool target_is_directory = false;
+        DirEntry followed;
+        Error follow_err;
+        if (pal::get_file_info_follow(source, followed, follow_err)) {
+            target_is_directory = followed.type == FileType::Directory;
+        }
+        Error link_err;
+        if (!pal::create_symlink(link_target, target, target_is_directory, link_err)) {
+            return fail(link_err.message.empty() ? target : link_err.message);
+        }
+        stats.symlinks_copied++;
+        emit(CopyEventType::Copied, target, "symlink");
+        if (options_.move) {
+            Error remove_err;
+            if (pal::remove_file(source, remove_err)) {
+                stats.files_deleted++;
+                control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+                emit(CopyEventType::Moved, source, "symlink");
+            } else {
+                return fail(remove_err.message.empty() ? source : remove_err.message);
+            }
+        }
+        return finish(true);
+    }
+
+    if (dry_run) {
+        stats.files_copied++;
+        stats.bytes_copied += effective_info.size;
+        control_->files_copied.fetch_add(1, std::memory_order_relaxed);
+        control_->bytes.fetch_add(effective_info.size, std::memory_order_relaxed);
+        if (options_.move) {
+            stats.files_deleted++;
+            control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+        }
+        emit(CopyEventType::Copied, target, "planned file");
+        return finish(true);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(control_->current_mutex);
+        control_->current_file = target;
+        control_->current_file_bytes.store(0, std::memory_order_relaxed);
+        control_->current_file_size.store(effective_info.size,
+                                          std::memory_order_relaxed);
+    }
+
+    AlignedBufferPool pool(options_.buffer_size, 1);
+    AlignedBufferPool::Block block = pool.acquire();
+    if (!block) {
+        return fail("buffer pool exhausted for " + source);
+    }
+
+    std::atomic<std::uint64_t> task_bytes{0};
+    pal::CopyControl copy_control;
+    copy_control.should_cancel = [this] { return control_->cancel.load(); };
+    copy_control.pause_gate = [this] { return control_->pause_gate(); };
+    copy_control.on_bytes = [this, &task_bytes](std::uint64_t count) {
+        task_bytes.fetch_add(count, std::memory_order_relaxed);
+        control_->bytes.fetch_add(count, std::memory_order_relaxed);
+        control_->current_file_bytes.fetch_add(count, std::memory_order_relaxed);
+    };
+
+    pal::FileCopyRequest request;
+    request.source = source;
+    request.destination = target;
+    request.expected_size = effective_info.size;
+    request.preserve_timestamps = options_.preserve_timestamps;
+    request.times = FileTimes::from_entry(effective_info);
+    request.buffer = block.data();
+    request.buffer_size = block.size();
+    request.fast_path_threshold = options_.fast_path_threshold;
+    request.allow_fast_path = options_.enable_fast_path;
+    request.control = &copy_control;
+
+    RetryPolicy policy;
+    policy.retries = options_.retries;
+    policy.wait_ms = options_.retry_wait_ms;
+
+    bool success = false;
+    Error task_error;
+    pal::FileCopyOutcome outcome;
+    success = run_with_retries(
+        policy,
+        [this, &request, &outcome, &task_bytes](Error& attempt_error) {
+            const std::uint64_t before = task_bytes.load(std::memory_order_relaxed);
+            if (!pal::copy_file(request, outcome, attempt_error)) {
+                const std::uint64_t after = task_bytes.load(std::memory_order_relaxed);
+                const std::uint64_t delta = after - before;
+                if (delta > 0) {
+                    task_bytes.fetch_sub(delta, std::memory_order_relaxed);
+                    control_->bytes.fetch_sub(delta, std::memory_order_relaxed);
+                    const std::uint64_t current =
+                        control_->current_file_bytes.load(std::memory_order_relaxed);
+                    if (delta <= current) {
+                        control_->current_file_bytes.fetch_sub(
+                            delta, std::memory_order_relaxed);
+                    } else {
+                        control_->current_file_bytes.store(0,
+                                                           std::memory_order_relaxed);
+                    }
+                }
+                return false;
+            }
+            if (options_.verify && !verify_files(request.source, request.destination,
+                                                  attempt_error)) {
+                const std::uint64_t after = task_bytes.load(std::memory_order_relaxed);
+                const std::uint64_t delta = after - before;
+                if (delta > 0) {
+                    task_bytes.fetch_sub(delta, std::memory_order_relaxed);
+                    control_->bytes.fetch_sub(delta, std::memory_order_relaxed);
+                    const std::uint64_t current =
+                        control_->current_file_bytes.load(std::memory_order_relaxed);
+                    if (delta <= current) {
+                        control_->current_file_bytes.fetch_sub(
+                            delta, std::memory_order_relaxed);
+                    } else {
+                        control_->current_file_bytes.store(0,
+                                                           std::memory_order_relaxed);
+                    }
+                }
+                Error cleanup_err;
+                pal::remove_file(request.destination, cleanup_err);
+                return false;
+            }
+            return true;
+        },
+        [this] { return control_->cancel.load(); },
+        [this] { return control_->pause_gate(); }, task_error,
+        [&emit, &source](unsigned attempt, const Error& retry_error) {
+            emit(CopyEventType::Retry, source,
+                 "attempt " + std::to_string(attempt) + " failed: " +
+                     retry_error.message);
+        });
+
+    {
+        std::lock_guard<std::mutex> lock(control_->current_mutex);
+        control_->current_file.clear();
+        control_->current_file_bytes.store(0, std::memory_order_relaxed);
+        control_->current_file_size.store(0, std::memory_order_relaxed);
+    }
+
+    if (!success) {
+        if (task_error.code == ErrorCode::Cancelled) {
+            return finish(false);
+        }
+        stats.files_failed++;
+        control_->files_failed.fetch_add(1, std::memory_order_relaxed);
+        const std::string message =
+            task_error.message.empty() ? source : task_error.message;
+        stats.errors.push_back(message);
+        emit(CopyEventType::Failed, source, message);
+        return finish(false);
+    }
+
+    if (options_.verify) {
+        stats.files_verified++;
+        control_->files_verified.fetch_add(1, std::memory_order_relaxed);
+        emit(CopyEventType::Verified, target, "");
+    }
+
+    if (options_.move) {
+        Error remove_err;
+        if (!pal::remove_file(source, remove_err)) {
+            const std::string message =
+                remove_err.message.empty() ? source : remove_err.message;
+            stats.files_failed++;
+            control_->files_failed.fetch_add(1, std::memory_order_relaxed);
+            stats.errors.push_back(message);
+            emit(CopyEventType::Failed, source, message);
+            return finish(false);
+        }
+        stats.files_deleted++;
+        control_->files_deleted.fetch_add(1, std::memory_order_relaxed);
+        emit(CopyEventType::Moved, source, "");
+    }
+
+    stats.files_copied++;
+    stats.bytes_copied += outcome.bytes_copied;
+    control_->files_copied.fetch_add(1, std::memory_order_relaxed);
+    emit(CopyEventType::Copied, target, "");
+    return finish(true);
+}
+
+bool CopyCoordinator::copy_paths(const std::vector<std::string>& sources,
+                                 const std::string& destination,
+                                 CopyStats& stats) {
+    stats = CopyStats{};
+    const auto batch_started = std::chrono::steady_clock::now();
+    if (sources.empty() || destination.empty()) {
+        stats.errors.push_back("no sources or destination supplied");
+        std::lock_guard<std::mutex> lock(control_->pause_mutex);
+        control_->state.store(CopyState::Failed);
+        return false;
+    }
+
+    control_->batch_active.store(true);
+    control_->started = batch_started;
+    bool all_ok = true;
+    for (const std::string& source : sources) {
+        if (source.empty()) {
+            stats.errors.push_back("empty source path");
+            all_ok = false;
+            continue;
+        }
+        const std::string name = pal::path_filename(source);
+        if (name.empty() || name == "/" || name == "." || name == "..") {
+            stats.errors.push_back("cannot determine top-level name for " + source);
+            all_ok = false;
+            continue;
+        }
+        const std::string target = pal::path_join(destination, name);
+        CopyStats one;
+        const bool ok = copy_tree(source, target, one);
+        all_ok = all_ok && ok;
+        stats.files_copied += one.files_copied;
+        stats.files_failed += one.files_failed;
+        stats.files_skipped += one.files_skipped;
+        stats.dirs_created += one.dirs_created;
+        stats.dirs_deleted += one.dirs_deleted;
+        stats.symlinks_copied += one.symlinks_copied;
+        stats.symlinks_skipped += one.symlinks_skipped;
+        stats.files_deleted += one.files_deleted;
+        stats.files_verified += one.files_verified;
+        stats.bytes_copied += one.bytes_copied;
+        stats.bytes_skipped += one.bytes_skipped;
+        stats.files_total += one.files_total;
+        stats.bytes_total += one.bytes_total;
+        stats.elapsed_seconds += one.elapsed_seconds;
+        stats.cancelled = stats.cancelled || one.cancelled;
+        stats.errors.insert(stats.errors.end(), one.errors.begin(), one.errors.end());
+        control_->files_copied.store(stats.files_copied, std::memory_order_relaxed);
+        control_->files_total.store(stats.files_total, std::memory_order_relaxed);
+        control_->files_failed.store(stats.files_failed, std::memory_order_relaxed);
+        control_->files_skipped.store(stats.files_skipped, std::memory_order_relaxed);
+        control_->files_verified.store(stats.files_verified, std::memory_order_relaxed);
+        control_->bytes.store(stats.bytes_copied, std::memory_order_relaxed);
+        control_->total_bytes.store(stats.bytes_total, std::memory_order_relaxed);
+        if (one.cancelled || control_->cancel.load()) {
+            stats.cancelled = true;
+            all_ok = false;
+            break;
+        }
+    }
+    control_->batch_active.store(false);
+
+    const auto batch_finished = std::chrono::steady_clock::now();
+    stats.elapsed_seconds =
+        std::chrono::duration<double>(batch_finished - batch_started).count();
+    {
+        std::lock_guard<std::mutex> lock(control_->current_mutex);
+        control_->started = batch_started;
+        control_->finished = batch_finished;
+        control_->current_file.clear();
+        control_->current_file_bytes.store(0, std::memory_order_relaxed);
+        control_->current_file_size.store(0, std::memory_order_relaxed);
+    }
+    control_->bytes.store(stats.bytes_copied, std::memory_order_relaxed);
+    control_->bytes_skipped.store(stats.bytes_skipped, std::memory_order_relaxed);
+    control_->files_copied.store(stats.files_copied, std::memory_order_relaxed);
+    control_->files_total.store(stats.files_total, std::memory_order_relaxed);
+    control_->files_skipped.store(stats.files_skipped, std::memory_order_relaxed);
+    control_->files_failed.store(stats.files_failed, std::memory_order_relaxed);
+    control_->files_deleted.store(stats.files_deleted, std::memory_order_relaxed);
+    control_->files_verified.store(stats.files_verified, std::memory_order_relaxed);
+    control_->total_bytes.store(stats.bytes_total, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(control_->pause_mutex);
+        control_->state.store(stats.cancelled
+                                  ? CopyState::Cancelled
+                                  : (all_ok ? CopyState::Completed : CopyState::Failed));
+    }
+    return all_ok;
 }
 
 }  // namespace dynacopy
