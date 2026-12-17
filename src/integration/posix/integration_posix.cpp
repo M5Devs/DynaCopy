@@ -117,10 +117,12 @@ std::string agent_plain_command(const Environment& env) {
 
 #endif
 
+#if !defined(__APPLE__)
 std::string agent_desktop_command(const Environment& env) {
     return env.app_dir.empty() ? "dynacopy-agent"
                                : desktop_quote(join(env.app_dir, "dynacopy-agent"));
 }
+#endif
 
 std::string data_root(const Environment& env, const Options& options) {
     if (options.system) {
@@ -312,6 +314,7 @@ std::string thunar_snippet(const std::string& gui, const std::string& paste) {
     return out.str();
 }
 
+#if !defined(__APPLE__)
 std::string agent_autostart(const std::string& agent) {
     std::ostringstream out;
     out << "[Desktop Entry]\n"
@@ -323,6 +326,7 @@ std::string agent_autostart(const std::string& agent) {
         << "X-GNOME-Autostart-enabled=true\n";
     return out.str();
 }
+#endif
 
 #if defined(__APPLE__)
 std::string apple_script(const std::string& gui) {
