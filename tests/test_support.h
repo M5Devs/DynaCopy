@@ -17,6 +17,15 @@
 #include "dynacopy/types.h"
 
 #if defined(_WIN32)
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#if !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -92,6 +101,9 @@ inline std::string wide_to_utf8(const std::wstring& wide) {
     const int needed = ::WideCharToMultiByte(CP_UTF8, 0, wide.data(),
                                              static_cast<int>(wide.size()), nullptr, 0,
                                              nullptr, nullptr);
+    if (needed <= 0) {
+        return std::string();
+    }
     std::string out(static_cast<std::size_t>(needed), '\0');
     ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), &out[0],
                           needed, nullptr, nullptr);
@@ -102,14 +114,18 @@ inline std::string wide_to_utf8(const std::wstring& wide) {
 inline std::string make_temp_dir(const std::string& tag) {
 #if defined(_WIN32)
     wchar_t base[MAX_PATH + 1] = {0};
-    const DWORD length = ::GetTempPathW(MAX_PATH, base);
-    if (length == 0) {
+    const DWORD length = ::GetTempPathW(MAX_PATH + 1, base);
+    if (length == 0 || length > static_cast<DWORD>(MAX_PATH)) {
         return std::string();
     }
-    std::wstring root(base, length);
+    std::wstring root(base, static_cast<std::size_t>(length));
+    std::wstring tag_wide;
+    tag_wide.reserve(tag.size());
+    for (char ch : tag) {
+        tag_wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
     for (unsigned attempt = 0; attempt < 1000; ++attempt) {
-        std::wstring candidate = root + L"dynacopy_" +
-                                 std::wstring(tag.begin(), tag.end()) + L"_" +
+        std::wstring candidate = root + L"dynacopy_" + tag_wide + L"_" +
                                  std::to_wstring(::GetCurrentProcessId()) + L"_" +
                                  std::to_wstring(::GetTickCount64()) + L"_" +
                                  std::to_wstring(attempt);
@@ -131,6 +147,20 @@ inline std::string make_temp_dir(const std::string& tag) {
 }
 
 inline void remove_tree(const std::string& path) {
+    dynacopy::DirEntry info;
+    dynacopy::Error info_err;
+    if (dynacopy::pal::get_file_info(path, info, info_err) &&
+        info.type != dynacopy::FileType::Directory) {
+        // Never follow symlinks here: unlinking the link must not touch its
+        // target (which may live outside the temporary tree).
+        dynacopy::Error remove_err;
+        if (!dynacopy::pal::remove_file(path, remove_err)) {
+            dynacopy::Error dir_err;
+            dynacopy::pal::remove_directory(path, dir_err);
+        }
+        return;
+    }
+
     dynacopy::Error err;
     std::unique_ptr<dynacopy::pal::DirReader> reader =
         dynacopy::pal::DirReader::open(path, err);
@@ -139,12 +169,7 @@ inline void remove_tree(const std::string& path) {
         dynacopy::Error next_err;
         while (reader->next(entry, next_err)) {
             const std::string child = dynacopy::pal::path_join(path, entry.name);
-            if (entry.type == dynacopy::FileType::Directory) {
-                remove_tree(child);
-            } else {
-                dynacopy::Error remove_err;
-                dynacopy::pal::remove_file(child, remove_err);
-            }
+            remove_tree(child);
         }
         reader->close();
         dynacopy::Error dir_err;
@@ -152,7 +177,10 @@ inline void remove_tree(const std::string& path) {
         return;
     }
     dynacopy::Error file_err;
-    dynacopy::pal::remove_file(path, file_err);
+    if (!dynacopy::pal::remove_file(path, file_err)) {
+        dynacopy::Error dir_err;
+        dynacopy::pal::remove_directory(path, dir_err);
+    }
 }
 
 // --- File helpers ----------------------------------------------------------

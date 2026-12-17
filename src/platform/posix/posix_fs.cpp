@@ -16,8 +16,10 @@
 
 #include "dynacopy/platform.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -30,6 +32,23 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if defined(SYS_copy_file_range)
+#define DYNACOPY_HAVE_COPY_FILE_RANGE 1
+#endif
+#endif
+
+#if defined(__APPLE__)
+#include <copyfile.h>
+#if defined(__has_include)
+#if __has_include(<sys/clonefile.h>)
+#include <sys/clonefile.h>
+#define DYNACOPY_HAVE_CLONEFILE 1
+#endif
+#endif
+#endif
 
 #if defined(__APPLE__)
 #define DC_STAT_ATIM(st) ((st).st_atimespec)
@@ -75,6 +94,118 @@ void fill_entry(const std::string& name, const struct stat& st, DirEntry& out) {
     out.hidden = !name.empty() && name[0] == '.';
 }
 
+bool control_proceed(const CopyControl* control, Error& err) {
+    if (control == nullptr) {
+        return true;
+    }
+    if (control->should_cancel && control->should_cancel()) {
+        err.code = ErrorCode::Cancelled;
+        err.message = "cancelled";
+        return false;
+    }
+    if (control->pause_gate && !control->pause_gate()) {
+        err.code = ErrorCode::Cancelled;
+        err.message = "cancelled";
+        return false;
+    }
+    return true;
+}
+
+void report_bytes(const CopyControl* control, std::uint64_t bytes) {
+    if (control != nullptr && control->on_bytes && bytes > 0) {
+        control->on_bytes(bytes);
+    }
+}
+
+/// Buffered pread/pwrite loop starting at @p start. Updates @p total.
+bool copy_buffered_fds(int in_fd, int out_fd, char* buffer, std::size_t buffer_size,
+                       std::uint64_t start, const CopyControl* control,
+                       std::uint64_t& total, Error& err) {
+    std::uint64_t offset = start;
+    total = start;
+    for (;;) {
+        if (!control_proceed(control, err)) {
+            return false;
+        }
+        ssize_t got;
+        do {
+            got = ::pread(in_fd, buffer, buffer_size, static_cast<off_t>(offset));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            set_error_from_native(err, errno, "pread");
+            return false;
+        }
+        if (got == 0) {
+            break;
+        }
+        ssize_t written = 0;
+        while (written < got) {
+            ssize_t put;
+            do {
+                put = ::pwrite(out_fd, buffer + written,
+                               static_cast<std::size_t>(got - written),
+                               static_cast<off_t>(offset + static_cast<std::uint64_t>(written)));
+            } while (put < 0 && errno == EINTR);
+            if (put < 0) {
+                set_error_from_native(err, errno, "pwrite");
+                return false;
+            }
+            if (put == 0) {
+                err.code = ErrorCode::IoError;
+                err.message = "short write";
+                return false;
+            }
+            written += put;
+        }
+        offset += static_cast<std::uint64_t>(got);
+        total = offset;
+        report_bytes(control, static_cast<std::uint64_t>(got));
+    }
+    return true;
+}
+
+#if defined(DYNACOPY_HAVE_COPY_FILE_RANGE)
+/// Returns 1 on success, 0 on hard error/cancel (err set), -1 if the kernel or
+/// filesystem does not support copy_file_range (caller should fall back).
+int copy_range_fds(int in_fd, int out_fd, std::uint64_t limit,
+                   const CopyControl* control, std::uint64_t& total, Error& err) {
+    std::uint64_t in_offset = total;
+    std::uint64_t out_offset = total;
+    while (total < limit) {
+        if (!control_proceed(control, err)) {
+            return 0;
+        }
+        const std::uint64_t remaining = limit - total;
+        const std::uint64_t chunk = std::min<std::uint64_t>(4u << 20, remaining);
+        loff_t source_off = static_cast<loff_t>(in_offset);
+        loff_t dest_off = static_cast<loff_t>(out_offset);
+        const long copied = static_cast<long>(::syscall(
+            SYS_copy_file_range, in_fd, &source_off, out_fd, &dest_off,
+            static_cast<std::size_t>(chunk), 0u));
+        if (copied < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int saved = errno;
+            if (saved == ENOSYS || saved == EXDEV || saved == EINVAL ||
+                saved == EOPNOTSUPP || saved == EPERM || saved == EBADF) {
+                return -1;
+            }
+            set_error_from_native(err, saved, "copy_file_range");
+            return 0;
+        }
+        if (copied == 0) {
+            break;
+        }
+        in_offset += static_cast<std::uint64_t>(copied);
+        out_offset += static_cast<std::uint64_t>(copied);
+        total += static_cast<std::uint64_t>(copied);
+        report_bytes(control, static_cast<std::uint64_t>(copied));
+    }
+    return 1;
+}
+#endif
+
 }  // namespace
 
 // --- DirReader -------------------------------------------------------------
@@ -96,15 +227,16 @@ DirReader::DirReader(DirReader&& other) noexcept = default;
 DirReader& DirReader::operator=(DirReader&& other) noexcept = default;
 
 std::unique_ptr<DirReader> DirReader::open(const std::string& path, Error& err) {
+    std::unique_ptr<Impl> impl(new Impl());
     DIR* dir = ::opendir(path.c_str());
     if (dir == nullptr) {
         set_error_from_native(err, errno, "opendir(" + path + ")");
         return nullptr;
     }
+    impl->dir = dir;
+    impl->path = path;
     std::unique_ptr<DirReader> reader(new DirReader());
-    reader->impl_.reset(new Impl());
-    reader->impl_->dir = dir;
-    reader->impl_->path = path;
+    reader->impl_ = std::move(impl);
     return reader;
 }
 
@@ -116,6 +248,7 @@ void DirReader::close() {
 }
 
 bool DirReader::next(DirEntry& out, Error& err) {
+    err.clear();
     if (!impl_ || impl_->dir == nullptr) {
         err.code = ErrorCode::InvalidArgument;
         err.message = "directory reader is not open";
@@ -137,6 +270,10 @@ bool DirReader::next(DirEntry& out, Error& err) {
         const std::string full = path_join(impl_->path, std::string(name));
         struct stat st;
         if (::lstat(full.c_str(), &st) != 0) {
+            if (errno == ENOENT) {
+                // The entry vanished between readdir and lstat; skip it.
+                continue;
+            }
             set_error_from_native(err, errno, "lstat(" + full + ")");
             return false;
         }
@@ -309,6 +446,128 @@ FileHandle open_file(const std::string& path, OpenMode mode, Error& err) {
     return FileHandle(static_cast<std::intptr_t>(fd));
 }
 
+// --- Whole-file copy -------------------------------------------------------
+
+bool copy_file(const FileCopyRequest& request, FileCopyOutcome& outcome, Error& err) {
+    outcome = FileCopyOutcome{};
+    err.clear();
+    if (!control_proceed(request.control, err)) {
+        return false;
+    }
+
+#if defined(DYNACOPY_HAVE_CLONEFILE)
+    // APFS copy-on-write clone: fastest possible, but only when the
+    // destination does not already exist.
+    if (request.allow_fast_path && request.expected_size >= request.fast_path_threshold &&
+        !path_exists(request.destination)) {
+        struct stat src_stat;
+        if (::stat(request.source.c_str(), &src_stat) == 0 &&
+            ::clonefile(request.source.c_str(), request.destination.c_str(), 0) == 0) {
+            outcome.bytes_copied = static_cast<std::uint64_t>(src_stat.st_size);
+            outcome.used_fast_path = true;
+            report_bytes(request.control, outcome.bytes_copied);
+            if (request.preserve_timestamps) {
+                Error time_err;
+                set_file_times(request.destination, request.times, time_err);
+            }
+            return true;
+        }
+    }
+#endif
+
+    FileHandle input = open_file(request.source, OpenMode::Read, err);
+    if (!input.valid()) {
+        return false;
+    }
+    FileHandle output = open_file(request.destination, OpenMode::WriteCreateTruncate, err);
+    if (!output.valid()) {
+        return false;
+    }
+    if (request.expected_size > 0) {
+        Error alloc_err;
+        output.preallocate(request.expected_size, alloc_err);
+    }
+
+    const int in_fd = static_cast<int>(input.native_handle());
+    const int out_fd = static_cast<int>(output.native_handle());
+
+    std::uint64_t actual_size = request.expected_size;
+    struct stat src_stat;
+    if (::fstat(in_fd, &src_stat) == 0 && src_stat.st_size >= 0) {
+        actual_size = static_cast<std::uint64_t>(src_stat.st_size);
+    }
+
+    std::vector<char> fallback_buffer;
+    char* buffer = static_cast<char*>(request.buffer);
+    std::size_t buffer_size = request.buffer_size;
+    if (buffer == nullptr || buffer_size == 0) {
+        buffer_size = 64 * 1024;
+        fallback_buffer.resize(buffer_size);
+        buffer = fallback_buffer.data();
+    }
+
+    std::uint64_t total = 0;
+    bool used_fast = false;
+    bool ok = true;
+
+#if defined(__APPLE__)
+    // fcopyfile cannot be interrupted mid-file, so only use it when no control
+    // hooks are installed; otherwise the chunked loop keeps pause/cancel snappy.
+    if (request.allow_fast_path && request.control == nullptr &&
+        actual_size >= request.fast_path_threshold && actual_size > 0) {
+        if (::fcopyfile(in_fd, out_fd, nullptr, COPYFILE_DATA) == 0) {
+            total = actual_size;
+            used_fast = true;
+        } else if (::ftruncate(out_fd, 0) != 0) {
+            set_error_from_native(err, errno, "ftruncate (fcopyfile fallback)");
+            ok = false;
+        }
+    }
+#endif
+
+#if defined(DYNACOPY_HAVE_COPY_FILE_RANGE)
+    if (ok && !used_fast && request.allow_fast_path &&
+        actual_size >= request.fast_path_threshold && actual_size > 0) {
+        const int range_result =
+            copy_range_fds(in_fd, out_fd, actual_size, request.control, total, err);
+        if (range_result == 1) {
+            used_fast = true;
+        } else if (range_result == 0) {
+            ok = false;
+        }
+        // range_result == -1: unsupported here, fall through to buffered copy.
+    }
+#endif
+
+    if (ok && !used_fast) {
+        ok = copy_buffered_fds(in_fd, out_fd, buffer, buffer_size, total, request.control,
+                               total, err);
+    }
+
+    if (ok && ::ftruncate(out_fd, static_cast<off_t>(total)) != 0) {
+        set_error_from_native(err, errno, "ftruncate (final size)");
+        ok = false;
+    }
+
+    output.reset();
+    input.reset();
+
+    if (!ok) {
+        Error cleanup_err;
+        remove_file(request.destination, cleanup_err);
+        return false;
+    }
+
+    if (request.preserve_timestamps) {
+        Error time_err;
+        set_file_times(request.destination, request.times, time_err);
+    }
+
+    outcome.bytes_copied = total;
+    outcome.used_fast_path = used_fast;
+    return true;
+}
+
 // --- Directory & metadata operations --------------------------------------
 
 bool create_directory(const std::string& path, Error& err) {
@@ -416,6 +675,16 @@ bool get_file_info(const std::string& path, DirEntry& out, Error& err) {
     return true;
 }
 
+bool get_file_info_follow(const std::string& path, DirEntry& out, Error& err) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) {
+        set_error_from_native(err, errno, "stat(" + path + ")");
+        return false;
+    }
+    fill_entry(path_filename(path), st, out);
+    return true;
+}
+
 bool path_exists(const std::string& path) {
     struct stat st;
     return ::lstat(path.c_str(), &st) == 0;
@@ -427,6 +696,45 @@ bool is_directory(const std::string& path) {
         return false;
     }
     return S_ISDIR(st.st_mode);
+}
+
+// --- Symbolic links --------------------------------------------------------
+
+bool read_symlink(const std::string& path, std::string& target, Error& err) {
+    std::vector<char> buffer(256);
+    for (;;) {
+        const ssize_t length = ::readlink(path.c_str(), buffer.data(), buffer.size());
+        if (length < 0) {
+            set_error_from_native(err, errno, "readlink(" + path + ")");
+            return false;
+        }
+        if (static_cast<std::size_t>(length) < buffer.size()) {
+            target.assign(buffer.data(), static_cast<std::size_t>(length));
+            return true;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
+bool create_symlink(const std::string& target, const std::string& link_path,
+                    bool target_is_directory, Error& err) {
+    (void)target_is_directory;  // POSIX infers the type from the target.
+    if (::symlink(target.c_str(), link_path.c_str()) != 0) {
+        set_error_from_native(err, errno, "symlink(" + link_path + ")");
+        return false;
+    }
+    return true;
+}
+
+bool canonical_path(const std::string& path, std::string& out, Error& err) {
+    char* resolved = ::realpath(path.c_str(), nullptr);
+    if (resolved == nullptr) {
+        set_error_from_native(err, errno, "realpath(" + path + ")");
+        return false;
+    }
+    out.assign(resolved);
+    std::free(resolved);
+    return true;
 }
 
 // --- Diagnostics -----------------------------------------------------------
@@ -451,6 +759,16 @@ ErrorCode classify_native_error(int native_code) {
         case EMFILE:
         case ENFILE:
             return ErrorCode::TooManyOpenFiles;
+        case EBUSY:
+#ifdef ETXTBSY
+        case ETXTBSY:
+#endif
+        case EAGAIN:  // EWOULDBLOCK is the same value on Linux/macOS.
+            return ErrorCode::Busy;
+#ifdef ECANCELED
+        case ECANCELED:
+            return ErrorCode::Cancelled;
+#endif
         case ENOSPC:
 #ifdef EDQUOT
         case EDQUOT:
@@ -536,6 +854,9 @@ std::string normalize_path(const std::string& path) {
 }
 
 std::string absolute_path(const std::string& path) {
+    if (path.empty()) {
+        return std::string();
+    }
     if (path_is_absolute(path)) {
         return normalize_path(path);
     }

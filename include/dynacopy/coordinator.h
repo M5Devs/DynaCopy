@@ -9,10 +9,53 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "dynacopy/types.h"
+
 namespace dynacopy {
+
+enum class CopyState {
+    Idle,
+    Running,
+    Paused,
+    Cancelling,
+    Cancelled,
+    Completed,
+    Failed
+};
+
+inline const char* to_string(CopyState state) {
+    switch (state) {
+        case CopyState::Idle:       return "idle";
+        case CopyState::Running:    return "running";
+        case CopyState::Paused:     return "paused";
+        case CopyState::Cancelling: return "cancelling";
+        case CopyState::Cancelled:  return "cancelled";
+        case CopyState::Completed:  return "completed";
+        case CopyState::Failed:     return "failed";
+    }
+    return "unknown";
+}
+
+/// Cheap, mostly lock-free view of copy progress. The only lock taken is a
+/// short one to copy the current file name; counters are atomics.
+struct ProgressSnapshot {
+    CopyState state = CopyState::Idle;
+    std::string current_file;
+    std::uint64_t bytes_copied = 0;
+    std::uint64_t total_bytes = 0;   ///< Discovered so far (grows during scan).
+    std::uint64_t files_copied = 0;
+    std::uint64_t files_total = 0;   ///< Discovered so far.
+    double bytes_per_second = 0.0;
+    unsigned active_workers = 0;
+    double elapsed_seconds = 0.0;
+};
+
+using ProgressCallback = std::function<void(const ProgressSnapshot&)>;
 
 struct CopyOptions {
     /// Worker threads. 0 selects hardware concurrency.
@@ -25,6 +68,16 @@ struct CopyOptions {
     bool preserve_timestamps = true;
     /// Overwrite existing destination files.
     bool overwrite = true;
+    /// Additional attempts for transient (sharing/lock) errors.
+    unsigned retries = 3;
+    /// Delay between attempts, in milliseconds.
+    unsigned retry_wait_ms = 500;
+    /// Symlink policy (Skip / CopyLink / Dereference).
+    SymlinkPolicy symlinks = default_symlink_policy();
+    /// Files at or above this size may use the platform fast path.
+    std::size_t fast_path_threshold = 4u << 20;
+    /// Allow copy_file_range / fcopyfile / unbuffered overlapped I/O.
+    bool enable_fast_path = true;
 };
 
 struct CopyStats {
@@ -32,8 +85,13 @@ struct CopyStats {
     std::uint64_t files_failed = 0;
     std::uint64_t files_skipped = 0;
     std::uint64_t dirs_created = 0;
+    std::uint64_t symlinks_copied = 0;
+    std::uint64_t symlinks_skipped = 0;
     std::uint64_t bytes_copied = 0;
+    std::uint64_t files_total = 0;
+    std::uint64_t bytes_total = 0;
     double elapsed_seconds = 0.0;
+    bool cancelled = false;
     std::vector<std::string> errors;
 };
 
@@ -47,14 +105,35 @@ public:
 
     const CopyOptions& options() const { return options_; }
 
+    /// Installs a progress callback. It is invoked from a dedicated reporter
+    /// thread roughly every 100 ms while a copy is active, plus once at the
+    /// end. Passing an empty function disables reporting.
+    void set_progress_callback(ProgressCallback callback);
+
+    /// Requests that workers pause before their next chunk. Safe to call from
+    /// any thread. A pause requested before copy_tree() starts the copy paused.
+    void pause();
+    /// Resumes a paused copy.
+    void resume();
+    /// Requests cancellation. Blocking waits and chunk loops observe it
+    /// promptly; copy_tree() then returns false.
+    void cancel();
+
+    bool cancelled() const;
+    CopyState state() const;
+    ProgressSnapshot progress() const;
+
     /// Recursively copies @p source into @p destination, populating @p stats.
-    /// Returns true when every file was copied successfully.
+    /// Returns true only when the copy completed without failures.
     bool copy_tree(const std::string& source,
                    const std::string& destination,
                    CopyStats& stats);
 
 private:
+    struct Control;
+
     CopyOptions options_;
+    std::unique_ptr<Control> control_;
 };
 
 }  // namespace dynacopy

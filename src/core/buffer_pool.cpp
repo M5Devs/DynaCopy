@@ -118,7 +118,7 @@ AlignedBufferPool::~AlignedBufferPool() {
 AlignedBufferPool::Block AlignedBufferPool::acquire() {
     std::unique_lock<std::mutex> lock(mutex_);
     available_cv_.wait(lock, [this] { return shutting_down_ || !free_indices_.empty(); });
-    if (free_indices_.empty()) {
+    if (shutting_down_ || free_indices_.empty()) {
         return Block();
     }
     const std::size_t index = free_indices_.back();
@@ -128,7 +128,7 @@ AlignedBufferPool::Block AlignedBufferPool::acquire() {
 
 AlignedBufferPool::Block AlignedBufferPool::try_acquire() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (free_indices_.empty()) {
+    if (shutting_down_ || free_indices_.empty()) {
         return Block();
     }
     const std::size_t index = free_indices_.back();

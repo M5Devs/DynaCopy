@@ -15,8 +15,13 @@ std::size_t default_thread_count() {
 ThreadPool::ThreadPool(std::size_t thread_count) {
     const std::size_t count = thread_count == 0 ? default_thread_count() : thread_count;
     threads_.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        threads_.emplace_back([this] { worker_loop(); });
+    try {
+        for (std::size_t i = 0; i < count; ++i) {
+            threads_.emplace_back([this] { worker_loop(); });
+        }
+    } catch (...) {
+        shutdown();
+        throw;
     }
 }
 

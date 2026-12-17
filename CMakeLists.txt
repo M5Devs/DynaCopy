@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.1.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,6 +45,7 @@ endif()
 add_library(dynacopy STATIC
     src/core/buffer_pool.cpp
     src/core/thread_pool.cpp
+    src/core/retry.cpp
     src/core/coordinator.cpp
     ${DYNACOPY_PLATFORM_SOURCES}
 )
@@ -55,12 +56,19 @@ target_include_directories(dynacopy PUBLIC
 )
 dynacopy_apply_warnings(dynacopy)
 
+if(NOT WIN32)
+    target_compile_definitions(dynacopy PUBLIC _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
+endif()
+
 find_package(Threads REQUIRED)
 target_link_libraries(dynacopy PUBLIC Threads::Threads)
 
 add_executable(dynacopy_cli src/cli/main.cpp)
 set_target_properties(dynacopy_cli PROPERTIES OUTPUT_NAME dynacopy)
 target_link_libraries(dynacopy_cli PRIVATE dynacopy)
+if(WIN32)
+    target_link_libraries(dynacopy_cli PRIVATE shell32)
+endif()
 dynacopy_apply_warnings(dynacopy_cli)
 
 include(GNUInstallDirs)
@@ -73,13 +81,23 @@ install(DIRECTORY include/dynacopy DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(DYNACOPY_BUILD_TESTS)
     enable_testing()
-    set(DYNACOPY_TESTS test_buffer_pool test_thread_pool test_pal test_integration)
+    set(DYNACOPY_TESTS
+        test_buffer_pool
+        test_thread_pool
+        test_pal
+        test_retry
+        test_fastpath
+        test_control
+        test_symlinks
+        test_integration
+    )
     foreach(test_name IN LISTS DYNACOPY_TESTS)
         add_executable(dynacopy_${test_name} tests/${test_name}.cpp)
         target_link_libraries(dynacopy_${test_name} PRIVATE dynacopy)
         target_include_directories(dynacopy_${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
         dynacopy_apply_warnings(dynacopy_${test_name})
         add_test(NAME ${test_name} COMMAND dynacopy_${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 240)
     endforeach()
 
     add_test(NAME cli_smoke
@@ -88,4 +106,5 @@ if(DYNACOPY_BUILD_TESTS)
             -DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/cli_smoke
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke.cmake
     )
+    set_tests_properties(cli_smoke PROPERTIES TIMEOUT 120)
 endif()

@@ -153,9 +153,18 @@ int main() {
 
 #if defined(_WIN32)
     CHECK_STR(pal::normalize_path("C:/a//b/./c/../d"), "C:\\a\\b\\d");
+    CHECK_STR(pal::normalize_path("C:..\\a"), "C:..\\a");
+    CHECK_STR(pal::normalize_path("..\\a\\..\\b"), "..\\b");
+    CHECK_STR(pal::normalize_path("\\\\server\\share\\a\\..\\..\\b"),
+              "\\\\server\\share\\b");
     CHECK_STR(pal::path_join("C:\\a", "b"), "C:\\a\\b");
-    CHECK_STR(pal::path_filename("C:\\a\\b\\c.txt"), "c.txt");
+    CHECK_STR(pal::normalize_path("\\\\?\\C:\\"), "\\\\?\\C:\\");
     CHECK_STR(pal::path_parent("C:\\a\\b\\c.txt"), "C:\\a\\b");
+    CHECK_STR(pal::path_parent("\\\\?\\C:\\a"), "\\\\?\\C:\\");
+    CHECK_STR(pal::path_parent("\\\\?\\C:\\a\\b"), "\\\\?\\C:\\a");
+    CHECK_STR(pal::path_parent("\\\\?\\UNC\\server\\share\\a"),
+              "\\\\?\\UNC\\server\\share");
+    CHECK_STR(pal::path_filename("C:\\a\\b\\c.txt"), "c.txt");
     CHECK(pal::path_is_absolute("C:\\x"));
     CHECK(!pal::path_is_absolute("x"));
 #else

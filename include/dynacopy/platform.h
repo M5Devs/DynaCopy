@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -36,7 +37,7 @@ enum class OpenMode {
 class DirReader {
 public:
     /// Opens @p path for enumeration. Returns nullptr on failure and fills
-    /// @p err. Only regular entries are returned; "." and ".." are filtered.
+    /// @p err. Entries are returned in native order; "." and ".." are filtered.
     static std::unique_ptr<DirReader> open(const std::string& path, Error& err);
 
     ~DirReader();
@@ -108,6 +109,47 @@ private:
 
 FileHandle open_file(const std::string& path, OpenMode mode, Error& err);
 
+// --- Whole-file copy with platform fast paths ------------------------------
+
+/// Cooperative control hooks consulted between I/O chunks. All callbacks are
+/// optional and may be null. They are intentionally cheap: the engine uses
+/// atomics so the hot I/O path never takes a lock just to report progress.
+struct CopyControl {
+    /// Return true to abort the copy.
+    std::function<bool()> should_cancel;
+    /// Blocks while paused; returns false if cancellation was requested.
+    std::function<bool()> pause_gate;
+    /// Reports bytes transferred since the previous call.
+    std::function<void(std::uint64_t)> on_bytes;
+};
+
+struct FileCopyRequest {
+    std::string source;
+    std::string destination;
+    /// Size observed during enumeration (a hint only; the copy reads to EOF).
+    std::uint64_t expected_size = 0;
+    bool preserve_timestamps = true;
+    FileTimes times{};
+    /// Optional aligned scratch buffer, typically from AlignedBufferPool.
+    void* buffer = nullptr;
+    std::size_t buffer_size = 0;
+    /// Files at or above this size may use the platform fast path.
+    std::size_t fast_path_threshold = 4u << 20;
+    bool allow_fast_path = true;
+    const CopyControl* control = nullptr;
+};
+
+struct FileCopyOutcome {
+    std::uint64_t bytes_copied = 0;
+    bool used_fast_path = false;
+};
+
+/// Copies one file, choosing a platform fast path (copy_file_range, fcopyfile/
+/// clonefile, or unbuffered+overlapped I/O) when appropriate and falling back
+/// to a buffered read/write loop otherwise. On failure any partial destination
+/// is removed. Returns false and fills @p err on error (including cancellation).
+bool copy_file(const FileCopyRequest& request, FileCopyOutcome& outcome, Error& err);
+
 // --- Directory & metadata operations --------------------------------------
 
 /// Creates a single directory (parent must exist).
@@ -125,8 +167,25 @@ bool set_file_times(const std::string& path, const FileTimes& times, Error& err)
 /// lstat-style metadata lookup (does not follow symlinks).
 bool get_file_info(const std::string& path, DirEntry& out, Error& err);
 
+/// stat-style metadata lookup (follows symlinks to the final target).
+bool get_file_info_follow(const std::string& path, DirEntry& out, Error& err);
+
 bool path_exists(const std::string& path);
 bool is_directory(const std::string& path);
+
+// --- Symbolic links --------------------------------------------------------
+
+/// Reads the raw target of a symbolic link (POSIX readlink / Win32 reparse).
+bool read_symlink(const std::string& path, std::string& target, Error& err);
+
+/// Creates a symbolic link at @p link_path pointing at @p target. On Win32 the
+/// unprivileged-create flag is attempted first; if the OS or policy rejects it
+/// the call fails with AccessDenied so callers can report a skip.
+bool create_symlink(const std::string& target, const std::string& link_path,
+                    bool target_is_directory, Error& err);
+
+/// Resolves @p path to a canonical, absolute form suitable for cycle detection.
+bool canonical_path(const std::string& path, std::string& out, Error& err);
 
 // --- Diagnostics -----------------------------------------------------------
 

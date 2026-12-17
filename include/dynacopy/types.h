@@ -50,6 +50,8 @@ enum class ErrorCode {
     NoSpace,
     IoError,
     Unsupported,
+    Busy,        ///< Transient: resource temporarily busy or locked.
+    Cancelled,   ///< Operation cancelled by the caller.
     Unknown
 };
 
@@ -66,9 +68,33 @@ inline const char* to_string(ErrorCode code) {
         case ErrorCode::NoSpace:         return "no-space";
         case ErrorCode::IoError:         return "io-error";
         case ErrorCode::Unsupported:     return "unsupported";
+        case ErrorCode::Busy:            return "busy";
+        case ErrorCode::Cancelled:       return "cancelled";
         case ErrorCode::Unknown:         return "unknown";
     }
     return "unknown";
+}
+
+/// True for errors that are worth retrying (sharing/lock violations, EBUSY).
+inline bool is_transient_error(ErrorCode code) {
+    return code == ErrorCode::Busy;
+}
+
+/// How symbolic links encountered in the source tree are handled.
+enum class SymlinkPolicy {
+    Skip,        ///< Leave links out of the destination.
+    CopyLink,    ///< Recreate the link (preserve).
+    Dereference  ///< Follow the link and copy the target's contents.
+};
+
+/// Safe platform default: preserve links on POSIX, skip on Windows (creating
+/// links there may require elevated privileges or Developer Mode).
+inline SymlinkPolicy default_symlink_policy() {
+#if defined(_WIN32)
+    return SymlinkPolicy::Skip;
+#else
+    return SymlinkPolicy::CopyLink;
+#endif
 }
 
 /// Result of a platform operation. Default-constructed Error means success.

@@ -11,6 +11,7 @@
 
 using dynacopy::CopyCoordinator;
 using dynacopy::CopyOptions;
+using dynacopy::CopyState;
 using dynacopy::CopyStats;
 using dynacopy::DirEntry;
 using dynacopy::Error;
@@ -90,6 +91,14 @@ int main() {
     source.empty_dir = pal::path_join(source.deeper, "empty_dir");
     REQUIRE(build_source_tree(source));
 
+    {
+        CopyCoordinator invalid(CopyOptions{});
+        CopyStats invalid_stats;
+        CHECK(!invalid.copy_tree("", pal::path_join(base, "invalid_dst"), invalid_stats));
+        CHECK(invalid.state() == CopyState::Failed);
+        CHECK(!invalid_stats.errors.empty());
+    }
+
     CopyOptions options;
     options.threads = 4;
     options.buffer_size = 64 * 1024;
@@ -117,6 +126,37 @@ int main() {
 
     // Empty files stay empty.
     CHECK_EQ(dctest::read_file(pal::path_join(dst, "empty.dat")).size(), 0);
+
+#if defined(_WIN32)
+    // Windows long-path coverage: build a source deeper than MAX_PATH (260)
+    // and verify the \\?\ translation works for scan, create and copy.
+    {
+        const std::string long_src = pal::path_join(base, "long_src");
+        std::string deep_src = long_src;
+        std::vector<std::string> segments;
+        for (int i = 0; i < 10; ++i) {
+            const std::string segment =
+                "segment_" + std::to_string(i) + "_0123456789abcdef";
+            segments.push_back(segment);
+            deep_src = pal::path_join(deep_src, segment);
+        }
+        Error long_err;
+        REQUIRE(pal::create_directories(deep_src, long_err));
+        REQUIRE(dctest::write_file(pal::path_join(deep_src, "payload.txt"),
+                                   "long-path-ok"));
+        const std::string long_dst = pal::path_join(base, "long_dst");
+        CopyCoordinator long_coordinator(options);
+        CopyStats long_stats;
+        CHECK(long_coordinator.copy_tree(long_src, long_dst, long_stats));
+        CHECK_EQ(long_stats.files_copied, 1);
+        std::string deep_dst = long_dst;
+        for (const std::string& segment : segments) {
+            deep_dst = pal::path_join(deep_dst, segment);
+        }
+        CHECK_STR(dctest::read_file(pal::path_join(deep_dst, "payload.txt")),
+                  "long-path-ok");
+    }
+#endif
 
     // --- overwrite semantics -------------------------------------------------
     const std::string dst_small = pal::path_join(dst, "small.txt");
@@ -164,6 +204,14 @@ int main() {
     CHECK(!coordinator.copy_tree(source.root, source.root, same_stats));
     CHECK(!same_stats.errors.empty());
 
+#if defined(_WIN32)
+    // Windows paths are case-insensitive; a differently-cased destination is
+    // still the source directory and must be rejected.
+    CopyStats case_stats;
+    CHECK(!coordinator.copy_tree(source.root, pal::path_join(base, "SRC"), case_stats));
+    CHECK(!case_stats.errors.empty());
+#endif
+
     // --- determinism across thread counts ------------------------------------
     const std::string dst_single = pal::path_join(base, "dst_single");
     CopyOptions single_options = options;
@@ -182,6 +230,18 @@ int main() {
     CHECK(many_coordinator.copy_tree(source.root, dst_many, many_stats));
     std::string many_message;
     CHECK(dctest::verify_trees_equal(source.root, dst_many, true, many_message));
+
+    // --- forced fast path (odd sizes, platform acceleration) ----------------
+    const std::string dst_fast = pal::path_join(base, "dst_fast");
+    CopyOptions fast_options = options;
+    fast_options.fast_path_threshold = 0;
+    CopyCoordinator fast_coordinator(fast_options);
+    CopyStats fast_stats;
+    CHECK(fast_coordinator.copy_tree(source.root, dst_fast, fast_stats));
+    CHECK_EQ(fast_stats.files_copied, source.expected_files);
+    CHECK_EQ(fast_stats.bytes_copied, source.expected_bytes);
+    std::string fast_message;
+    CHECK(dctest::verify_trees_equal(source.root, dst_fast, true, fast_message));
 
     dctest::remove_tree(base);
     CHECK(!pal::path_exists(base));
