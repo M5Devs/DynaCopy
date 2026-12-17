@@ -501,8 +501,7 @@ void unregister_handlers(HKEY root) {
 
 }  // namespace
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE
-DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
+STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
     if (ppv == nullptr) {
         return E_POINTER;
     }
@@ -513,11 +512,11 @@ DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
     return factory.QueryInterface(riid, ppv);
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllCanUnloadNow() {
+STDAPI DllCanUnloadNow() {
     return g_object_count == 0 ? S_OK : S_FALSE;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE
+extern "C" HRESULT STDAPICALLTYPE
 DynaCopyRegisterServer(BOOL system_wide) {
     register_handlers(system_wide ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER,
                       system_wide != FALSE);
@@ -525,18 +524,18 @@ DynaCopyRegisterServer(BOOL system_wide) {
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE
+extern "C" HRESULT STDAPICALLTYPE
 DynaCopyUnregisterServer(BOOL system_wide) {
     unregister_handlers(system_wide ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER);
     ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllRegisterServer() {
+STDAPI DllRegisterServer() {
     return DynaCopyRegisterServer(FALSE);
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllUnregisterServer() {
+STDAPI DllUnregisterServer() {
     return DynaCopyUnregisterServer(FALSE);
 }
 

@@ -17,9 +17,6 @@
 #if !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0601  // Windows 7
 #endif
-#if !defined(FIND_FIRST_EX_LARGE_FETCH)
-#define FIND_FIRST_EX_LARGE_FETCH 0x2
-#endif
 
 #include "dynacopy/platform.h"
 
@@ -35,6 +32,10 @@
 
 #include <windows.h>
 #include <winioctl.h>
+
+#if !defined(FIND_FIRST_EX_LARGE_FETCH)
+#define FIND_FIRST_EX_LARGE_FETCH 0x2
+#endif
 
 namespace dynacopy {
 namespace pal {

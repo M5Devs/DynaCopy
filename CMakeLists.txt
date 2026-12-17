@@ -143,6 +143,7 @@ if(DYNACOPY_BUILD_INTEGRATION)
             src/integration/win32/shell_extension.cpp
             src/integration/win32/clipboard_win32.cpp
             src/integration/clipboard_parse.cpp
+            src/integration/win32/dynacopy_shell.def
         )
         target_include_directories(dynacopy_shell PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -235,7 +236,7 @@ if(DYNACOPY_BUILD_GUI)
         ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
     )
-    target_include_directories(dynacopy_imgui PUBLIC
+    target_include_directories(dynacopy_imgui SYSTEM PUBLIC
         ${imgui_SOURCE_DIR}
         ${imgui_SOURCE_DIR}/backends
     )
