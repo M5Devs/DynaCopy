@@ -47,13 +47,26 @@ int main() {
     TEST_BEGIN("test_collision");
 
     // --- Rename naming -----------------------------------------------------
-    CHECK_STR(dynacopy::collision_rename_path("/a/file.txt", 1), "/a/file (1).txt");
-    CHECK_STR(dynacopy::collision_rename_path("/a/file.txt", 3), "/a/file (3).txt");
-    CHECK_STR(dynacopy::collision_rename_path("/a/archive.tar.gz", 2),
-              "/a/archive.tar (2).gz");
-    CHECK_STR(dynacopy::collision_rename_path("/a/.bashrc", 1), "/a/.bashrc (1)");
-    CHECK_STR(dynacopy::collision_rename_path("/a/noext", 1), "/a/noext (1)");
-    CHECK_STR(dynacopy::collision_rename_path("/a/file.txt", 0), "/a/file.txt");
+    // Compare file names rather than whole paths: the PAL normalises
+    // separators, so "a/file.txt" becomes "a\\file.txt" on Windows.
+    const std::string base = dynacopy::pal::path_join("a", "file.txt");
+    const auto renamed = [](const std::string& path) {
+        return dynacopy::pal::path_filename(path);
+    };
+    CHECK_STR(renamed(dynacopy::collision_rename_path(base, 1)), "file (1).txt");
+    CHECK_STR(renamed(dynacopy::collision_rename_path(base, 3)), "file (3).txt");
+    CHECK_STR(renamed(dynacopy::collision_rename_path(
+                  dynacopy::pal::path_join("a", "archive.tar.gz"), 2)),
+              "archive.tar (2).gz");
+    CHECK_STR(renamed(dynacopy::collision_rename_path(
+                  dynacopy::pal::path_join("a", ".bashrc"), 1)),
+              ".bashrc (1)");
+    CHECK_STR(renamed(dynacopy::collision_rename_path(
+                  dynacopy::pal::path_join("a", "noext"), 1)),
+              "noext (1)");
+    CHECK_STR(dynacopy::collision_rename_path(base, 0), base);
+    CHECK_STR(dynacopy::pal::path_parent(dynacopy::collision_rename_path(base, 1)),
+              dynacopy::pal::path_parent(base));
 #if defined(_WIN32)
     CHECK_STR(dynacopy::collision_rename_path("C:\\a\\file.txt", 1),
               "C:\\a\\file (1).txt");
