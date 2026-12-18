@@ -1200,6 +1200,54 @@ bool is_directory(const std::string& path) {
     return false;
 }
 
+// --- Volume space ----------------------------------------------------------
+
+bool get_disk_space(const std::string& path, DiskSpaceInfo& out, Error& err) {
+    if (path.empty()) {
+        err.code = ErrorCode::InvalidArgument;
+        err.message = "empty path for disk space query";
+        return false;
+    }
+    // GetDiskFreeSpaceExW needs an existing path; walk up to the nearest
+    // ancestor so a not-yet-created destination still resolves its volume.
+    std::string probe = path;
+    while (!probe.empty() && ::GetFileAttributesW(to_native_path(probe).c_str()) ==
+                                 INVALID_FILE_ATTRIBUTES) {
+        const std::string parent = path_parent(probe);
+        if (parent.empty() || parent == probe) {
+            break;
+        }
+        probe = parent;
+    }
+    if (probe.empty()) {
+        return false;
+    }
+
+    ULARGE_INTEGER available;
+    ULARGE_INTEGER total;
+    ULARGE_INTEGER free_bytes;
+    available.QuadPart = 0;
+    total.QuadPart = 0;
+    free_bytes.QuadPart = 0;
+    if (::GetDiskFreeSpaceExW(to_native_path(probe).c_str(), &available, &total,
+                             &free_bytes) == 0) {
+        set_error_from_native(err, static_cast<int>(::GetLastError()),
+                              "GetDiskFreeSpaceExW(" + probe + ")");
+        return false;
+    }
+    out.total_bytes = total.QuadPart;
+    out.free_bytes = free_bytes.QuadPart;
+    out.available_bytes = available.QuadPart;
+    err.clear();
+    return true;
+}
+
+std::uint64_t get_available_disk_space(const std::string& path) {
+    DiskSpaceInfo info;
+    Error err;
+    return get_disk_space(path, info, err) ? info.available_bytes : 0;
+}
+
 // --- Symbolic links --------------------------------------------------------
 
 bool read_symlink(const std::string& path, std::string& target, Error& err) {

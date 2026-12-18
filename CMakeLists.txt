@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DynaCopy VERSION 0.6.0 LANGUAGES CXX)
+project(DynaCopy VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,6 +52,9 @@ add_library(dynacopy STATIC
     src/core/retry.cpp
     src/core/hash.cpp
     src/core/filter.cpp
+    src/core/collision.cpp
+    src/core/config.cpp
+    src/core/throttle.cpp
     src/core/coordinator.cpp
     ${DYNACOPY_PLATFORM_SOURCES}
 )
@@ -254,6 +257,7 @@ if(DYNACOPY_BUILD_GUI)
     add_executable(dynacopy_gui
         src/gui/main.cpp
         src/gui/folder_picker.cpp
+        src/gui/integration_agent.cpp
     )
     set_target_properties(dynacopy_gui PROPERTIES OUTPUT_NAME dynacopy-gui)
     target_link_libraries(dynacopy_gui PRIVATE
@@ -263,6 +267,11 @@ if(DYNACOPY_BUILD_GUI)
         OpenGL::GL
     )
     target_compile_definitions(dynacopy_gui PRIVATE SDL_MAIN_HANDLED)
+    if(DYNACOPY_BUILD_INTEGRATION)
+        target_link_libraries(dynacopy_gui PRIVATE dynacopy_integration)
+        target_compile_definitions(dynacopy_gui PRIVATE
+            DYNACOPY_GUI_HAS_INTEGRATION=1)
+    endif()
     if(WIN32)
         target_link_libraries(dynacopy_gui PRIVATE shell32 ole32)
     endif()
@@ -321,6 +330,11 @@ if(DYNACOPY_BUILD_TESTS)
         test_modes
         test_view_model
         test_batch
+        test_config
+        test_diskspace
+        test_collision
+        test_throttle
+        test_queue
     )
     foreach(test_name IN LISTS DYNACOPY_TESTS)
         add_executable(dynacopy_${test_name} tests/${test_name}.cpp)
@@ -332,6 +346,7 @@ if(DYNACOPY_BUILD_TESTS)
     endforeach()
     target_link_libraries(dynacopy_test_view_model PRIVATE dynacopy_gui_model)
     target_link_libraries(dynacopy_test_batch PRIVATE dynacopy_gui_model)
+    target_link_libraries(dynacopy_test_queue PRIVATE dynacopy_gui_model)
     if(DYNACOPY_BUILD_INTEGRATION)
         add_executable(dynacopy_test_clipboard tests/test_clipboard.cpp)
         target_link_libraries(dynacopy_test_clipboard PRIVATE dynacopy_integration)

@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -707,6 +708,49 @@ bool is_directory(const std::string& path) {
         return false;
     }
     return S_ISDIR(st.st_mode);
+}
+
+// --- Volume space ----------------------------------------------------------
+
+bool get_disk_space(const std::string& path, DiskSpaceInfo& out, Error& err) {
+    if (path.empty()) {
+        err.code = ErrorCode::InvalidArgument;
+        err.message = "empty path for disk space query";
+        return false;
+    }
+    // statvfs needs an existing path; walk up to the nearest ancestor.
+    std::string probe = path;
+    while (!probe.empty() && !path_exists(probe)) {
+        const std::string parent = path_parent(probe);
+        if (parent.empty() || parent == probe) {
+            break;
+        }
+        probe = parent;
+    }
+    if (probe.empty()) {
+        probe = "/";
+    }
+
+    struct statvfs stats;
+    std::memset(&stats, 0, sizeof(stats));
+    if (::statvfs(probe.c_str(), &stats) != 0) {
+        set_error_from_native(err, errno, "statvfs(" + probe + ")");
+        return false;
+    }
+    const std::uint64_t fragment = stats.f_frsize != 0 ? stats.f_frsize
+                                                       : stats.f_bsize;
+    out.total_bytes = static_cast<std::uint64_t>(stats.f_blocks) * fragment;
+    out.free_bytes = static_cast<std::uint64_t>(stats.f_bfree) * fragment;
+    out.available_bytes =
+        static_cast<std::uint64_t>(stats.f_bavail) * fragment;
+    err.clear();
+    return true;
+}
+
+std::uint64_t get_available_disk_space(const std::string& path) {
+    DiskSpaceInfo info;
+    Error err;
+    return get_disk_space(path, info, err) ? info.available_bytes : 0;
 }
 
 // --- Symbolic links --------------------------------------------------------

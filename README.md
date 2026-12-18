@@ -13,9 +13,11 @@ engine, an aligned reusable buffer pool, optional fast paths such as
 small SDL2 + Dear ImGui dashboard. The core engine does not use
 `std::filesystem` for scanning or copying.
 
-> **Status: Milestone 6 — release packaging and benchmarks.** The engine,
-> GUI, shell integration, clipboard agent, benchmark suite, CPack packages and
-> automated GitHub release workflow are in place. Version **0.6.0**.
+> **Status: Milestone 7 — SuperCopier-style transfer UX.** Persistent hardware
+> profiles, pre-copy disk-space checks, an interactive file-collision dialog, a
+> live speed limiter, a dashboard control center and an editable live queue sit
+> on top of the Milestone 6 engine, integration and packaging work. Version
+> **0.7.0**.
 
 ---
 
@@ -39,6 +41,11 @@ It keeps the hot path small and explicit:
 - **Safe controls** — pause, resume, cancel, retry policies, symlink policies,
   dry-run planning, glob filters, sync/mirror/move modes and timestamp
   preservation.
+- **SuperCopier-style UX** — a Control Center dashboard with one-click OS
+  integration, hardware profiles (Legacy HDD / Balanced SSD / NVMe / Custom),
+  a pre-copy disk-space check, an interactive *File Exists* dialog with
+  *Apply to all*, a live token-bucket speed limiter and an editable transfer
+  queue that accepts drag-and-drop mid-transfer.
 - **Desktop and shell integration** — optional GUI plus Explorer, KDE,
   Nautilus/Nemo/Caja, Thunar, Finder Services and an opt-in clipboard agent.
 - **Reproducible releases** — CPack ZIP/NSIS/TGZ/DEB packages and a tag-driven
@@ -91,23 +98,60 @@ dynacopy ./project /backup/project --move --verify
 # Preview a filtered plan without touching the destination
 dynacopy ./project /backup/project \
   --include '*.cpp' --include '*.h' --exclude 'build/*' --dry-run
+
+# Resolve conflicts by renaming, and cap the transfer at 20 MiB/s
+dynacopy ./photos /backup/photos --collision rename --speed-limit 20M
+
+# Use a hardware profile and remember it as the default
+dynacopy ./project /backup/project --profile legacy_hdd --save-config
+
+# Copy even though the destination reports too little free space
+dynacopy ./project /backup/project --skip-space-check
 ```
 
 `dynacopy --help` lists every option. The CLI supports `--sync`/`--update`,
 `--mirror`, `--move`, `--verify`, `--dry-run`, repeatable `--include` and
-`--exclude` patterns, `--symlinks skip|preserve|follow`, retry controls and a
-`--` path terminator.
+`--exclude` patterns, `--symlinks skip|preserve|follow`, retry controls,
+`--collision overwrite|skip|newer|rename|cancel`, `--speed-limit <rate>`,
+`--skip-space-check`, `--profile legacy_hdd|balanced_ssd|nvme_beast|custom`,
+`--config <path>`, `--no-config`, `--save-config` and a `--` path terminator.
+Rates accept `K`, `M` and `G` suffixes (`0` means unlimited).
+
+Defaults live in `dynacopy.ini` (`~/.config/dynacopy/dynacopy.ini` on POSIX,
+`%APPDATA%\DynaCopy\dynacopy.ini` on Windows; override with
+`DYNACOPY_CONFIG`). Explicit CLI flags always win over saved defaults, and the
+CLI never blocks on a prompt: `--collision ask` is rejected because the
+interactive policy is GUI-only.
 
 ### GUI
 
 ```bash
+# Dashboard mode: Control Center + Manual Copy tabs
 dynacopy-gui
+
+# Transfer popup mode: compact live view that starts immediately
 dynacopy-gui --src ./project ./assets --dst /backup --mode copy --auto-start
 ```
 
-The GUI exposes the same engine controls as the CLI: source/destination cards,
-folder pickers, drag-and-drop, modes, filters, verification, worker count,
-pause/resume/cancel, live throughput and an event log.
+**Dashboard mode** (no `--src`/`--dst`) opens the Control Center:
+
+1. A one-click **Enable / Disable DynaCopy Default OS Integration & Paste
+   Agent** toggle that runs the installer and starts or stops
+   `dynacopy-agent`.
+2. A **Hardware Profile** selector — *Legacy HDD* (2 threads, conservative
+   buffers), *Balanced SSD* (6), *NVMe* (16) or *Custom* — plus a thread
+   slider and **Save as default**.
+3. A **Manual Copy** tab for ad-hoc transfers at any time.
+
+**Transfer popup mode** (`--auto-start`) opens the compact live view with the
+rolling speed graph, a live **Speed Limiter** slider (with 1/5/20/100 MiB/s
+presets), the *File Exists* and *Insufficient Disk Space* dialogs, and a
+collapsible **Queued Files** panel where pending rows can be skipped or removed
+and new paths appended by drag-and-drop or the Add field.
+
+Every preference — profile, threads, verification, timestamp preservation,
+collision policy, speed limit and integration state — is persisted to
+`dynacopy.ini` and reused on the next launch.
 
 ### OS integration
 
@@ -222,7 +266,7 @@ cpack -C Release -G NSIS
 The tag-driven workflow in `.github/workflows/release.yml` builds Windows
 (MSVC, static runtime), Linux (GCC, static libstdc++/libgcc) and macOS
 (AppleClang) packages, computes `SHA256SUMS.txt`, and publishes a GitHub
-Release. Push a version tag such as `v0.6.0`, or run the workflow manually and
+Release. Push a version tag such as `v0.7.0`, or run the workflow manually and
 provide the tag.
 
 ---
@@ -237,6 +281,26 @@ provide the tag.
 | `--move` | Delete source files and empty source directories after successful copies |
 | `--verify` | Compare xxHash64 of source and destination; delete a bad destination |
 | `--dry-run` | Plan and report without creating or deleting anything |
+| `--collision rename` | Keep both files: `name (1).ext`, `name (2).ext`, ... |
+| `--collision newer` | Overwrite only when the source is newer |
+| `--speed-limit 10M` | Token-bucket throttle; adjustable live in the GUI |
+
+### Conflict and space policies
+
+| `--collision` | Behavior |
+| --- | --- |
+| `overwrite` (default) | Replace the destination file |
+| `skip` | Keep the destination file (`--no-overwrite` is an alias) |
+| `newer` | Overwrite only when the source mtime is newer |
+| `rename` | Copy alongside as `name (1).ext` |
+| `cancel` | Abort the whole transfer at the first conflict |
+| `ask` | GUI only: pause and show the *File Exists* dialog |
+
+Before copying, DynaCopy sums the bytes to transfer and compares them with the
+free space on the destination volume (`GetDiskFreeSpaceExW` on Windows,
+`statvfs` on POSIX). The CLI fails with the required and available figures
+unless `--skip-space-check` is passed; the GUI shows *Continue Anyway*,
+*Recheck* and *Cancel*. Dry runs never perform the check.
 
 Safety defaults include preserve-timestamps, platform-appropriate symlink
 handling, retryable transient errors, and no deletion of source data until a
@@ -249,7 +313,8 @@ copy (and optional verification) succeeds.
 ```text
 include/dynacopy/          Public libdynacopy headers
 src/core/                  Buffer pool, thread pool, scheduler, coordinator,
-                           hashing, filters, retry policy
+                           hashing, filters, retry policy, collision resolver,
+                           bandwidth throttler, INI config and profiles
 src/platform/win32/        Win32 PAL: long paths, UTF-16, unbuffered fast path
 src/platform/posix/        POSIX PAL: Linux/macOS, copy_file_range/clonefile
 src/gui/                   SDL2 + Dear ImGui front end and headless view model
@@ -274,7 +339,10 @@ ctest --test-dir build --output-on-failure
 The suite covers the PAL, aligned buffer pool, thread pool, retry policy,
 symlink handling, fast paths, control hooks, hash verification, filters,
 sync/mirror/move modes, GUI view model, multi-source batches, clipboard parsing,
-integration manager behavior and a CLI smoke test.
+integration manager behavior and a CLI smoke test. Milestone 7 adds config
+round-trip and profile mapping, disk-space detection and refusal, every
+collision policy (including simulated *Ask* with *Apply to all*), throttler rate
+and cancellation behavior, and live queue add/remove through `GuiController`.
 
 CI runs GCC, Clang and ASan+UBSan on Linux, MSVC on Windows, and AppleClang on
 macOS. Release CI adds static-runtime packaging and checksum generation.
@@ -289,6 +357,8 @@ macOS. Release CI adds static-runtime packaging and checksum generation.
 - [x] M4 — Interactive GUI dashboard
 - [x] M5 — Native OS integration and clipboard agents
 - [x] M6 — Benchmarks, CPack packaging, automated releases
+- [x] M7 — Control dashboard, hardware profiles, collision dialog,
+  disk-space check, live speed limiter and editable queue
 - [ ] Later — further performance tuning and platform polish
 
 ## License

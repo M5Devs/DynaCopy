@@ -138,6 +138,149 @@ GuiLaunchOptions parse_launch_args(int argc, const char* const* argv) {
     return parse_launch_args(args);
 }
 
+Config gui_settings_to_config(const GuiSettings& settings) {
+    Config config;
+    config.profile = settings.profile;
+    config.threads = settings.threads;
+    config.verify = settings.verify;
+    config.preserve_timestamps = settings.preserve_times;
+    config.collision = settings.no_overwrite ? CollisionPolicy::Skip : settings.collision;
+    config.speed_limit_kbps = settings.speed_limit_kbps;
+    config.skip_space_check = settings.skip_space_check;
+    config.integration_enabled = settings.integration_enabled;
+    config.intercept_paste = settings.intercept_paste;
+    return config;
+}
+
+void apply_config_to_gui_settings(const Config& config, GuiSettings& settings) {
+    settings.profile = config.profile;
+    settings.threads = config.threads;
+    settings.verify = config.verify;
+    settings.preserve_times = config.preserve_timestamps;
+    settings.collision = config.collision;
+    settings.no_overwrite = config.collision == CollisionPolicy::Skip;
+    settings.speed_limit_kbps = config.speed_limit_kbps;
+    settings.skip_space_check = config.skip_space_check;
+    settings.integration_enabled = config.integration_enabled;
+    settings.intercept_paste = config.intercept_paste;
+}
+
+// --- TransferQueue ---------------------------------------------------------
+
+void TransferQueue::set_sources(const std::vector<std::string>& sources) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    items_.clear();
+    for (const std::string& source : sources) {
+        if (source.empty()) {
+            continue;
+        }
+        const bool duplicate =
+            std::any_of(items_.begin(), items_.end(),
+                        [&source](const QueuedItem& item) { return item.source == source; });
+        if (!duplicate) {
+            items_.push_back(QueuedItem{source, false, false});
+        }
+    }
+}
+
+bool TransferQueue::add(const std::string& source) {
+    if (source.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool duplicate =
+        std::any_of(items_.begin(), items_.end(),
+                    [&source](const QueuedItem& item) { return item.source == source; });
+    if (duplicate) {
+        return false;
+    }
+    items_.push_back(QueuedItem{source, false, false});
+    return true;
+}
+
+bool TransferQueue::remove_at(std::size_t index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (index >= items_.size() || items_[index].started) {
+        return false;
+    }
+    items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
+}
+
+bool TransferQueue::skip_at(std::size_t index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (index >= items_.size() || items_[index].started) {
+        return false;
+    }
+    items_[index].skipped = true;
+    return true;
+}
+
+void TransferQueue::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    items_.clear();
+}
+
+std::vector<QueuedItem> TransferQueue::items() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return items_;
+}
+
+std::size_t TransferQueue::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return items_.size();
+}
+
+std::vector<std::string> TransferQueue::pending_sources() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> pending;
+    for (const QueuedItem& item : items_) {
+        if (!item.started && !item.skipped) {
+            pending.push_back(item.source);
+        }
+    }
+    return pending;
+}
+
+std::size_t TransferQueue::pending_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t count = 0;
+    for (const QueuedItem& item : items_) {
+        if (!item.started && !item.skipped) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool TransferQueue::has_pending() const { return pending_count() > 0; }
+
+bool TransferQueue::copyable(const std::string& source) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const QueuedItem& item : items_) {
+        if (item.source == source) {
+            return !item.skipped;
+        }
+    }
+    return false;
+}
+
+void TransferQueue::mark_started(const std::vector<std::string>& sources) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (QueuedItem& item : items_) {
+        if (std::find(sources.begin(), sources.end(), item.source) != sources.end()) {
+            item.started = true;
+        }
+    }
+}
+
+void TransferQueue::reset_started() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (QueuedItem& item : items_) {
+        item.started = false;
+    }
+}
+
 void TransferViewModel::begin() {
     state_ = CopyState::Running;
     progress_ = ProgressSnapshot{};
@@ -309,6 +452,22 @@ CopyOptions TransferViewModel::to_copy_options() const {
     options.dry_run = settings_.dry_run;
     options.excludes = split_patterns(settings_.excludes);
     options.includes = split_patterns(settings_.includes);
+    options.collision = settings_.no_overwrite ? CollisionPolicy::Skip
+                                               : settings_.collision;
+    options.speed_limit_kbps = settings_.speed_limit_kbps;
+    options.skip_space_check = settings_.skip_space_check;
+    options.available_bytes_override = settings_.available_bytes_override;
+
+    const ProfileDefaults defaults = profile_defaults(settings_.profile);
+    if (defaults.threads != 0 && options.threads == 0) {
+        options.threads = defaults.threads;
+    }
+    if (defaults.buffer_size != 0) {
+        options.buffer_size = defaults.buffer_size;
+    }
+    if (defaults.buffer_count != 0) {
+        options.buffer_count = defaults.buffer_count;
+    }
 
     switch (settings_.mode) {
         case TransferMode::Copy:
@@ -384,6 +543,8 @@ std::string TransferViewModel::status_text(CopyState state) {
 GuiController::GuiController() = default;
 
 GuiController::~GuiController() {
+    prompt_cancel_.store(true);
+    prompt_cv_.notify_all();
     if (coordinator_) {
         coordinator_->cancel();
     }
@@ -397,14 +558,35 @@ bool GuiController::start() {
     if (worker_.joinable()) {
         join_worker();
     }
-    if (!view_.can_start()) {
+
+    std::vector<std::string> sources;
+    if (queue_.has_pending()) {
+        sources = queue_.pending_sources();
+    } else {
+        sources = effective_sources(view_.settings());
+        if (sources.empty()) {
+            view_.add_log(LogLevel::Error,
+                          "Source and destination must both be set before starting.");
+            return false;
+        }
+        queue_.set_sources(sources);
+        sources = queue_.pending_sources();
+    }
+    if (view_.settings().destination.empty()) {
         view_.add_log(LogLevel::Error,
                       "Source and destination must both be set before starting.");
         return false;
     }
+    if (sources.empty()) {
+        view_.add_log(LogLevel::Warning, "Nothing left in the queue to copy.");
+        return false;
+    }
+    batch_mode_ = !view_.settings().sources.empty() || sources.size() > 1;
+    if (!batch_mode_) {
+        // Batched copies mark rows as they are dequeued (source_started).
+        queue_.mark_started(sources);
+    }
 
-    const bool batch_mode = !view_.settings().sources.empty();
-    const std::vector<std::string> sources = effective_sources(view_.settings());
     const std::string destination = view_.settings().destination;
     CopyOptions options = view_.to_copy_options();
     options.event_callback = [this](const CopyEvent& event) {
@@ -413,6 +595,25 @@ bool GuiController::start() {
             pending_events_.push_back(event);
         }
     };
+    options.source_gate = [this](const std::string& path) { return queue_.copyable(path); };
+    options.source_started = [this](const std::string& path) {
+        queue_.mark_started({path});
+    };
+
+    prompt_cancel_.store(false);
+    if (view_.settings().collision == CollisionPolicy::Ask) {
+        collision_ = std::make_shared<CollisionResolver>(
+            CollisionPolicy::Ask, [this](const CollisionInfo& info) {
+                return wait_for_collision_answer(info);
+            });
+        options.collision_resolver = collision_;
+    } else {
+        collision_.reset();
+    }
+    options.disk_space_confirmation = [this](const DiskSpaceCheck& info) {
+        return wait_for_disk_space_answer(info);
+    };
+
     coordinator_.reset(new CopyCoordinator(std::move(options)));
     {
         std::lock_guard<std::mutex> lock(event_mutex_);
@@ -429,6 +630,7 @@ bool GuiController::start() {
         result_stats_ = CopyStats{};
     }
     worker_done_.store(false);
+    const bool batch_mode = batch_mode_;
     worker_ = std::thread([this, sources, destination, batch_mode] {
         CopyStats stats;
         bool ok = false;
@@ -496,6 +698,12 @@ void GuiController::update() {
                      : (cancelled ? "Transfer cancelled." : "Transfer completed with errors."),
                   now_seconds());
     coordinator_.reset();
+    // Files dropped or queued while this batch ran start automatically. A
+    // pre-flight failure (no files even planned) must not retry in a loop.
+    const bool preflight_failure = stats.files_total == 0 && !ok && !stats.errors.empty();
+    if (!cancelled && !preflight_failure && queue_.has_pending()) {
+        start();
+    }
 }
 
 void GuiController::pause() {
@@ -518,6 +726,8 @@ void GuiController::cancel() {
     if (!coordinator_) {
         return;
     }
+    prompt_cancel_.store(true);
+    prompt_cv_.notify_all();
     coordinator_->cancel();
     if (view_.is_active() && !worker_done_.load()) {
         view_.set_state(CopyState::Cancelling);
@@ -527,6 +737,118 @@ void GuiController::cancel() {
 
 bool GuiController::running() const {
     return worker_.joinable() && !worker_done_.load();
+}
+
+bool GuiController::enqueue(const std::string& source) {
+    if (!queue_.add(source)) {
+        return false;
+    }
+    view_.add_log(LogLevel::Info, "Queued: " + source, now_seconds());
+    return true;
+}
+
+bool GuiController::enqueue(const std::vector<std::string>& sources) {
+    bool added = false;
+    for (const std::string& source : sources) {
+        added = enqueue(source) || added;
+    }
+    return added;
+}
+
+bool GuiController::remove_queued(std::size_t index) {
+    return queue_.remove_at(index);
+}
+
+bool GuiController::skip_queued(std::size_t index) {
+    return queue_.skip_at(index);
+}
+
+void GuiController::clear_queue() { queue_.clear(); }
+
+void GuiController::set_speed_limit_kbps(std::uint64_t kbps) {
+    view_.settings().speed_limit_kbps = kbps;
+    if (coordinator_) {
+        coordinator_->set_speed_limit_kbps(kbps);
+    }
+}
+
+std::uint64_t GuiController::speed_limit_kbps() const {
+    if (coordinator_) {
+        return coordinator_->speed_limit_kbps();
+    }
+    return view_.settings().speed_limit_kbps;
+}
+
+GuiController::CollisionPrompt GuiController::collision_prompt() const {
+    std::lock_guard<std::mutex> lock(prompt_mutex_);
+    return collision_prompt_;
+}
+
+GuiController::DiskSpacePrompt GuiController::disk_space_prompt() const {
+    std::lock_guard<std::mutex> lock(prompt_mutex_);
+    return disk_space_prompt_;
+}
+
+void GuiController::answer_collision(CollisionDecision decision, bool apply_to_all) {
+    {
+        std::lock_guard<std::mutex> lock(prompt_mutex_);
+        collision_answer_.decision = decision;
+        collision_answer_.apply_to_all = apply_to_all;
+        collision_answer_ready_ = true;
+    }
+    prompt_cv_.notify_all();
+}
+
+void GuiController::answer_disk_space(bool proceed) {
+    {
+        std::lock_guard<std::mutex> lock(prompt_mutex_);
+        disk_space_answer_ = proceed;
+        disk_space_answer_ready_ = true;
+    }
+    prompt_cv_.notify_all();
+}
+
+CollisionAnswer GuiController::wait_for_collision_answer(const CollisionInfo& info) {
+    std::unique_lock<std::mutex> lock(prompt_mutex_);
+    if (prompt_cancel_.load()) {
+        return CollisionAnswer{CollisionDecision::Skip, false};
+    }
+    collision_prompt_.active = true;
+    collision_prompt_.info = info;
+    collision_answer_ready_ = false;
+    prompt_cv_.notify_all();
+    prompt_cv_.wait(lock, [this] {
+        return collision_answer_ready_ || prompt_cancel_.load();
+    });
+    CollisionAnswer answer;
+    if (collision_answer_ready_) {
+        answer = collision_answer_;
+    } else {
+        answer = CollisionAnswer{CollisionDecision::Skip, false};
+    }
+    collision_prompt_.active = false;
+    collision_prompt_.info = CollisionInfo{};
+    collision_answer_ready_ = false;
+    return answer;
+}
+
+bool GuiController::wait_for_disk_space_answer(const DiskSpaceCheck& info) {
+    std::unique_lock<std::mutex> lock(prompt_mutex_);
+    if (prompt_cancel_.load()) {
+        return false;
+    }
+    disk_space_prompt_.active = true;
+    disk_space_prompt_.info = info;
+    disk_space_answer_ready_ = false;
+    prompt_cv_.notify_all();
+    prompt_cv_.wait(lock, [this] {
+        return disk_space_answer_ready_ || prompt_cancel_.load();
+    });
+    const bool proceed = disk_space_answer_ready_ && disk_space_answer_;
+    disk_space_prompt_.active = false;
+    disk_space_prompt_.info = DiskSpaceCheck{};
+    disk_space_answer_ready_ = false;
+    return proceed;
 }
 
 void GuiController::join_worker() {
@@ -572,6 +894,10 @@ void GuiController::drain_events() {
             case CopyEventType::Retry:
                 level = LogLevel::Warning;
                 prefix = "Retry";
+                break;
+            case CopyEventType::Renamed:
+                level = LogLevel::Info;
+                prefix = "Renamed";
                 break;
             case CopyEventType::Error:
                 level = LogLevel::Error;

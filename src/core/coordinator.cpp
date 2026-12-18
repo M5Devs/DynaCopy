@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -214,12 +215,171 @@ void populate_stats(const SharedState& shared, double elapsed, CopyStats& stats)
     }
 }
 
+std::string format_bytes_human(std::uint64_t bytes) {
+    static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+    double value = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < sizeof(units) / sizeof(units[0])) {
+        value /= 1024.0;
+        ++unit;
+    }
+    char buffer[64];
+    if (unit == 0) {
+        std::snprintf(buffer, sizeof(buffer), "%llu B",
+                      static_cast<unsigned long long>(bytes));
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.1f %s", value, units[unit]);
+    }
+    return buffer;
+}
+
+bool accumulate_tree_bytes(const std::string& path, std::uint64_t& total) {
+    DirEntry info;
+    Error info_err;
+    if (!pal::get_file_info(path, info, info_err)) {
+        return false;
+    }
+    if (info.type == FileType::Regular) {
+        total += info.size;
+        return true;
+    }
+    if (info.type != FileType::Directory) {
+        return true;
+    }
+    Error open_err;
+    std::unique_ptr<pal::DirReader> reader = pal::DirReader::open(path, open_err);
+    if (!reader) {
+        return false;
+    }
+    DirEntry entry;
+    Error next_err;
+    while (reader->next(entry, next_err)) {
+        if (entry.type == FileType::Regular) {
+            total += entry.size;
+        } else if (entry.type == FileType::Directory) {
+            accumulate_tree_bytes(pal::path_join(path, entry.name), total);
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
+DiskSpaceCheck evaluate_disk_space(std::uint64_t required_bytes,
+                                   std::uint64_t available_bytes) {
+    DiskSpaceCheck check;
+    check.required_bytes = required_bytes;
+    check.available_bytes = available_bytes;
+    check.checked = true;
+    check.sufficient = required_bytes <= available_bytes;
+    return check;
+}
+
+bool estimate_required_bytes(const std::vector<std::string>& sources,
+                             std::uint64_t& out) {
+    std::uint64_t total = 0;
+    bool ok = true;
+    for (const std::string& source : sources) {
+        if (source.empty()) {
+            continue;
+        }
+        if (!accumulate_tree_bytes(source, total)) {
+            ok = false;
+        }
+    }
+    out = total;
+    return ok;
+}
+
+DiskSpaceCheck check_disk_space(const std::vector<std::string>& sources,
+                                const std::string& destination) {
+    DiskSpaceCheck check;
+    estimate_required_bytes(sources, check.required_bytes);
+    pal::DiskSpaceInfo info;
+    Error err;
+    if (pal::get_disk_space(destination, info, err)) {
+        check.available_bytes = info.available_bytes;
+        check.checked = true;
+        check.sufficient = check.required_bytes <= check.available_bytes;
+    }
+    return check;
+}
+
 CopyCoordinator::CopyCoordinator(CopyOptions options)
-    : options_(std::move(options)), control_(new Control()) {}
+    : options_(std::move(options)), control_(new Control()) {
+    if (options_.throttle) {
+        throttle_ = options_.throttle;
+    } else if (options_.speed_limit_kbps > 0) {
+        throttle_ = std::make_shared<BandwidthThrottler>(options_.speed_limit_kbps);
+    }
+
+    if (options_.collision_resolver) {
+        collision_ = options_.collision_resolver;
+    } else {
+        CollisionPolicy policy = options_.collision;
+        if (!options_.overwrite && policy == CollisionPolicy::Overwrite) {
+            policy = CollisionPolicy::Skip;
+        }
+        collision_ = std::make_shared<CollisionResolver>(policy,
+                                                        options_.collision_callback);
+    }
+}
 
 CopyCoordinator::~CopyCoordinator() = default;
+
+void CopyCoordinator::set_speed_limit_kbps(std::uint64_t limit_kbps) {
+    options_.speed_limit_kbps = limit_kbps;
+    if (!throttle_) {
+        throttle_ = std::make_shared<BandwidthThrottler>(limit_kbps);
+        return;
+    }
+    throttle_->set_limit_kbps(limit_kbps);
+}
+
+std::uint64_t CopyCoordinator::speed_limit_kbps() const {
+    return throttle_ ? throttle_->limit_kbps() : options_.speed_limit_kbps;
+}
+
+std::shared_ptr<BandwidthThrottler> CopyCoordinator::throttler() const {
+    return throttle_;
+}
+
+std::shared_ptr<CollisionResolver> CopyCoordinator::collision_resolver() const {
+    return collision_;
+}
+
+bool CopyCoordinator::space_check_allows(const std::vector<std::string>& sources,
+                                         const std::string& destination,
+                                         std::string& message) {
+    if (options_.dry_run || options_.skip_space_check) {
+        return true;
+    }
+    DiskSpaceCheck check = check_disk_space(sources, destination);
+    if (options_.available_bytes_override != 0) {
+        check.available_bytes = options_.available_bytes_override;
+        check.checked = true;
+        check.sufficient = check.required_bytes <= check.available_bytes;
+    }
+    if (!check.checked || check.sufficient) {
+        return true;
+    }
+    if (options_.disk_space_confirmation) {
+        bool proceed = false;
+        try {
+            proceed = options_.disk_space_confirmation(check);
+        } catch (...) {
+            proceed = false;
+        }
+        if (proceed) {
+            return true;
+        }
+    }
+    message = "insufficient disk space for " + destination + ": required " +
+              format_bytes_human(check.required_bytes) + ", available " +
+              format_bytes_human(check.available_bytes) +
+              " (pass --skip-space-check to override)";
+    return false;
+}
 
 void CopyCoordinator::set_progress_callback(ProgressCallback callback) {
     std::lock_guard<std::mutex> lock(control_->callback_mutex);
@@ -409,6 +569,12 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     }
     if (source_root_info.type == FileType::Regular ||
         source_root_info.type == FileType::Symlink) {
+        if (!control_->batch_active.load()) {
+            std::string space_message;
+            if (!space_check_allows({src_root}, dst_root, space_message)) {
+                return fail_early(space_message);
+            }
+        }
         const bool ok = copy_single_file(src_root, dst_root, source_root_info, stats);
         {
             std::lock_guard<std::mutex> lock(control_->pause_mutex);
@@ -493,6 +659,12 @@ bool CopyCoordinator::copy_tree(const std::string& source,
     }
 
     Error err;
+    if (!control_->batch_active.load()) {
+        std::string space_message;
+        if (!space_check_allows({src_root}, dst_root, space_message)) {
+            return fail_early(space_message);
+        }
+    }
     if (dry_run) {
         if (pal::path_exists(dst_root) && !pal::is_directory(dst_root)) {
             return fail_early("destination is not a directory: " + dst_root);
@@ -637,6 +809,11 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                     control_->bytes.fetch_add(count, std::memory_order_relaxed);
                     control_->current_file_bytes.fetch_add(count,
                                                            std::memory_order_relaxed);
+                    if (throttle_ && throttle_->limit_kbps() != 0) {
+                        throttle_->consume(count, [this] {
+                            return control_->cancel.load();
+                        });
+                    }
                 };
 
                 bool success = false;
@@ -657,7 +834,9 @@ bool CopyCoordinator::copy_tree(const std::string& source,
                     request.buffer = block.data();
                     request.buffer_size = block.size();
                     request.fast_path_threshold = options_.fast_path_threshold;
-                    request.allow_fast_path = options_.enable_fast_path;
+                    request.allow_fast_path =
+                        options_.enable_fast_path &&
+                        !(throttle_ && throttle_->limit_kbps() != 0);
                     request.control = &copy_control;
 
                     RetryPolicy policy;
@@ -827,35 +1006,83 @@ bool CopyCoordinator::copy_tree(const std::string& source,
 
     auto process_regular = [this, &filter, &shared, &enqueue_regular, &emit_event,
                             dry_run, sync_mode](const std::string& src_path,
-                                       const std::string& dst_path,
+                                       std::string dst_path,
                                        const std::string& relative,
                                        const DirEntry& info) {
         control_->files_total.fetch_add(1, std::memory_order_relaxed);
         control_->total_bytes.fetch_add(info.size, std::memory_order_relaxed);
 
+        auto skip_regular = [this, &shared, &emit_event, &info,
+                             &relative](const char* reason) {
+            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
+            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
+            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
+            emit_event(CopyEventType::Skipped, relative, reason);
+        };
+
         if (!filter.selected(relative)) {
-            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
-            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
-            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            emit_event(CopyEventType::Skipped, relative, "excluded by filter");
-            return;
-        }
-        if (!options_.overwrite && pal::path_exists(dst_path)) {
-            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
-            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
-            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            emit_event(CopyEventType::Skipped, relative, "destination exists");
+            skip_regular("excluded by filter");
             return;
         }
         if (sync_mode && sync_skip_candidate(dst_path, info)) {
-            shared.files_skipped.fetch_add(1, std::memory_order_relaxed);
-            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
-            shared.bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            control_->bytes_skipped.fetch_add(info.size, std::memory_order_relaxed);
-            emit_event(CopyEventType::Skipped, relative, "up to date");
+            skip_regular("up to date");
             return;
+        }
+        if (pal::path_exists(dst_path)) {
+            bool proceed = true;
+            if (dry_run) {
+                // Planning must never block on a dialog.
+                if (collision_->policy() == CollisionPolicy::Skip) {
+                    proceed = false;
+                }
+            } else {
+                CollisionInfo conflict;
+                conflict.source = src_path;
+                conflict.destination = dst_path;
+                conflict.source_size = info.size;
+                conflict.source_mtime_sec = info.mtime_sec;
+                conflict.source_mtime_nsec = info.mtime_nsec;
+                DirEntry existing;
+                Error existing_err;
+                if (pal::get_file_info(dst_path, existing, existing_err)) {
+                    conflict.destination_size = existing.size;
+                    conflict.destination_mtime_sec = existing.mtime_sec;
+                    conflict.destination_mtime_nsec = existing.mtime_nsec;
+                }
+                const CollisionResolution resolution = collision_->resolve(conflict);
+                switch (resolution.decision) {
+                    case CollisionDecision::Skip:
+                        proceed = false;
+                        break;
+                    case CollisionDecision::Cancel:
+                        {
+                            std::lock_guard<std::mutex> lock(control_->pause_mutex);
+                            control_->cancel.store(true);
+                            control_->state.store(CopyState::Cancelling);
+                        }
+                        control_->pause_cv.notify_all();
+                        emit_event(CopyEventType::Error, relative,
+                                   "cancelled at collision");
+                        return;
+                    case CollisionDecision::Rename:
+                        dst_path = resolution.target;
+                        emit_event(CopyEventType::Renamed, relative,
+                                   "renamed to " + dst_path);
+                        break;
+                    case CollisionDecision::OverwriteIfNewer:
+                        if (conflict.destination_is_newer()) {
+                            proceed = false;
+                        }
+                        break;
+                    case CollisionDecision::Overwrite:
+                        break;
+                }
+            }
+            if (!proceed) {
+                skip_regular("destination exists");
+                return;
+            }
         }
 
         if (dry_run) {
@@ -1402,15 +1629,6 @@ bool CopyCoordinator::copy_single_file(const std::string& source,
         }
     }
 
-    if (!options_.overwrite && pal::path_exists(target)) {
-        stats.files_skipped++;
-        stats.bytes_skipped += effective_info.size;
-        control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
-        control_->bytes_skipped.fetch_add(effective_info.size,
-                                           std::memory_order_relaxed);
-        emit(CopyEventType::Skipped, source, "destination exists");
-        return finish(true);
-    }
     if (sync_mode && sync_skip_candidate(target, effective_info)) {
         stats.files_skipped++;
         stats.bytes_skipped += effective_info.size;
@@ -1419,6 +1637,62 @@ bool CopyCoordinator::copy_single_file(const std::string& source,
                                            std::memory_order_relaxed);
         emit(CopyEventType::Skipped, source, "up to date");
         return finish(true);
+    }
+    if (pal::path_exists(target)) {
+        bool proceed = true;
+        if (dry_run) {
+            if (collision_->policy() == CollisionPolicy::Skip) {
+                proceed = false;
+            }
+        } else {
+            CollisionInfo conflict;
+            conflict.source = source;
+            conflict.destination = target;
+            conflict.source_size = effective_info.size;
+            conflict.source_mtime_sec = effective_info.mtime_sec;
+            conflict.source_mtime_nsec = effective_info.mtime_nsec;
+            DirEntry existing;
+            Error existing_err;
+            if (pal::get_file_info(target, existing, existing_err)) {
+                conflict.destination_size = existing.size;
+                conflict.destination_mtime_sec = existing.mtime_sec;
+                conflict.destination_mtime_nsec = existing.mtime_nsec;
+            }
+            const CollisionResolution resolution = collision_->resolve(conflict);
+            switch (resolution.decision) {
+                case CollisionDecision::Skip:
+                    proceed = false;
+                    break;
+                case CollisionDecision::Cancel:
+                    {
+                        std::lock_guard<std::mutex> lock(control_->pause_mutex);
+                        control_->cancel.store(true);
+                        control_->state.store(CopyState::Cancelling);
+                    }
+                    control_->pause_cv.notify_all();
+                    return finish(false);
+                case CollisionDecision::Rename:
+                    target = resolution.target;
+                    emit(CopyEventType::Renamed, target, "renamed");
+                    break;
+                case CollisionDecision::OverwriteIfNewer:
+                    if (conflict.destination_is_newer()) {
+                        proceed = false;
+                    }
+                    break;
+                case CollisionDecision::Overwrite:
+                    break;
+            }
+        }
+        if (!proceed) {
+            stats.files_skipped++;
+            stats.bytes_skipped += effective_info.size;
+            control_->files_skipped.fetch_add(1, std::memory_order_relaxed);
+            control_->bytes_skipped.fetch_add(effective_info.size,
+                                               std::memory_order_relaxed);
+            emit(CopyEventType::Skipped, source, "destination exists");
+            return finish(true);
+        }
     }
 
     if (source_info.type == FileType::Symlink &&
@@ -1500,6 +1774,9 @@ bool CopyCoordinator::copy_single_file(const std::string& source,
         task_bytes.fetch_add(count, std::memory_order_relaxed);
         control_->bytes.fetch_add(count, std::memory_order_relaxed);
         control_->current_file_bytes.fetch_add(count, std::memory_order_relaxed);
+        if (throttle_ && throttle_->limit_kbps() != 0) {
+            throttle_->consume(count, [this] { return control_->cancel.load(); });
+        }
     };
 
     pal::FileCopyRequest request;
@@ -1511,7 +1788,8 @@ bool CopyCoordinator::copy_single_file(const std::string& source,
     request.buffer = block.data();
     request.buffer_size = block.size();
     request.fast_path_threshold = options_.fast_path_threshold;
-    request.allow_fast_path = options_.enable_fast_path;
+    request.allow_fast_path =
+        options_.enable_fast_path && !(throttle_ && throttle_->limit_kbps() != 0);
     request.control = &copy_control;
 
     RetryPolicy policy;
@@ -1637,11 +1915,30 @@ bool CopyCoordinator::copy_paths(const std::vector<std::string>& sources,
 
     control_->batch_active.store(true);
     control_->started = batch_started;
+
+    {
+        std::string space_message;
+        if (!space_check_allows(sources, destination, space_message)) {
+            stats.errors.push_back(space_message);
+            control_->batch_active.store(false);
+            std::lock_guard<std::mutex> lock(control_->pause_mutex);
+            control_->state.store(CopyState::Failed);
+            return false;
+        }
+    }
+
     bool all_ok = true;
     for (const std::string& source : sources) {
         if (source.empty()) {
             stats.errors.push_back("empty source path");
             all_ok = false;
+            continue;
+        }
+        if (options_.source_started) {
+            options_.source_started(source);
+        }
+        if (options_.source_gate && !options_.source_gate(source)) {
+            stats.files_skipped++;
             continue;
         }
         const std::string name = pal::path_filename(source);

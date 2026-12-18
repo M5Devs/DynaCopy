@@ -57,6 +57,13 @@ void print_usage(std::FILE* out) {
                  "  --mirror             Sync, then delete destination extras (filter-aware)\n"
                  "  --move               Delete source files/dirs after successful copies\n"
                  "  --verify             Compare xxHash64 of source and destination\n"
+                 "  --collision MODE     overwrite | skip | newer | rename | cancel\n"
+                 "  --speed-limit RATE   Cap throughput (for example 500K, 10M; 0 = off)\n"
+                 "  --skip-space-check   Copy even when the destination looks too small\n"
+                 "  --profile NAME       legacy_hdd | balanced_ssd | nvme_beast | custom\n"
+                 "  --config PATH        Load defaults from PATH instead of dynacopy.ini\n"
+                 "  --no-config          Ignore the saved dynacopy.ini defaults\n"
+                 "  --save-config        Persist the effective settings after this run\n"
                  "  --exclude PATTERN    Exclude matching paths (repeatable)\n"
                  "  --include PATTERN    Only copy matching paths (repeatable whitelist)\n"
                  "  --dry-run            Plan and report without changing the filesystem\n"
@@ -173,6 +180,22 @@ int run(const std::vector<std::string>& args) {
     std::vector<std::string> excludes;
     std::vector<std::string> includes;
 
+    // M7: defaults may come from dynacopy.ini; explicit flags win.
+    bool threads_set = false;
+    bool verify_set = false;
+    bool preserve_set = false;
+    bool collision_set = false;
+    bool speed_set = false;
+    bool skip_space_set = false;
+    dynacopy::CollisionPolicy collision = dynacopy::CollisionPolicy::Overwrite;
+    std::uint64_t speed_limit_kbps = 0;
+    bool skip_space_check = false;
+    bool no_config = false;
+    bool save_config = false;
+    std::string config_path;
+    dynacopy::HardwareProfile profile = dynacopy::HardwareProfile::Custom;
+    bool profile_set = false;
+
     auto next_value = [&](int& index, const char* option) -> const char* {
         if (index + 1 >= argc) {
             std::fprintf(stderr, "error: %s requires a value\n", option);
@@ -197,6 +220,7 @@ int run(const std::vector<std::string>& args) {
         }
         if (arg == "--no-preserve-times") {
             preserve_times = false;
+            preserve_set = true;
             continue;
         }
         if (arg == "--no-overwrite") {
@@ -218,10 +242,62 @@ int run(const std::vector<std::string>& args) {
         }
         if (arg == "--verify") {
             verify = true;
+            verify_set = true;
             continue;
         }
         if (arg == "--dry-run") {
             dry_run = true;
+            continue;
+        }
+        if (arg == "--skip-space-check") {
+            skip_space_check = true;
+            skip_space_set = true;
+            continue;
+        }
+        if (arg == "--no-config") {
+            no_config = true;
+            continue;
+        }
+        if (arg == "--save-config") {
+            save_config = true;
+            continue;
+        }
+        if (arg == "--config" || arg == "--collision" || arg == "--speed-limit" ||
+            arg == "--profile") {
+            const char* value = next_value(i, arg.c_str());
+            if (value == nullptr || *value == '\0') {
+                std::fprintf(stderr, "error: %s requires a value\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--config") {
+                config_path = value;
+            } else if (arg == "--collision") {
+                dynacopy::CollisionPolicy parsed;
+                if (!dynacopy::parse_collision_policy(value, parsed) ||
+                    parsed == dynacopy::CollisionPolicy::Ask) {
+                    std::fprintf(stderr,
+                                 "error: --collision must be overwrite, skip, newer, "
+                                 "rename or cancel\n");
+                    return 2;
+                }
+                collision = parsed;
+                collision_set = true;
+            } else if (arg == "--speed-limit") {
+                if (!dynacopy::parse_rate_kbps(value, speed_limit_kbps)) {
+                    std::fprintf(stderr,
+                                 "error: --speed-limit needs a rate like 500K or 10M\n");
+                    return 2;
+                }
+                speed_set = true;
+            } else {
+                if (!dynacopy::parse_hardware_profile(value, profile)) {
+                    std::fprintf(stderr,
+                                 "error: --profile must be legacy_hdd, balanced_ssd, "
+                                 "nvme_beast or custom\n");
+                    return 2;
+                }
+                profile_set = true;
+            }
             continue;
         }
         if (arg == "--exclude" || arg == "--include") {
@@ -243,6 +319,7 @@ int run(const std::vector<std::string>& args) {
                 std::fprintf(stderr, "error: --threads requires an integer in 1..4096\n");
                 return 2;
             }
+            threads_set = true;
             continue;
         }
         if (arg == "--retries") {
@@ -280,6 +357,7 @@ int run(const std::vector<std::string>& args) {
                 std::fprintf(stderr, "error: --threads requires an integer in 1..4096\n");
                 return 2;
             }
+            threads_set = true;
             continue;
         }
         if (arg.compare(0, retries_prefix.size(), retries_prefix) == 0) {
@@ -302,6 +380,49 @@ int run(const std::vector<std::string>& args) {
                              "error: --symlinks must be skip, preserve or follow\n");
                 return 2;
             }
+            continue;
+        }
+        const std::string collision_prefix = "--collision=";
+        const std::string speed_prefix = "--speed-limit=";
+        const std::string profile_prefix = "--profile=";
+        const std::string config_prefix = "--config=";
+        if (arg.compare(0, config_prefix.size(), config_prefix) == 0) {
+            config_path = arg.substr(config_prefix.size());
+            continue;
+        }
+        if (arg.compare(0, collision_prefix.size(), collision_prefix) == 0) {
+            dynacopy::CollisionPolicy parsed;
+            if (!dynacopy::parse_collision_policy(arg.substr(collision_prefix.size()),
+                                                  parsed) ||
+                parsed == dynacopy::CollisionPolicy::Ask) {
+                std::fprintf(stderr,
+                             "error: --collision must be overwrite, skip, newer, "
+                             "rename or cancel\n");
+                return 2;
+            }
+            collision = parsed;
+            collision_set = true;
+            continue;
+        }
+        if (arg.compare(0, speed_prefix.size(), speed_prefix) == 0) {
+            if (!dynacopy::parse_rate_kbps(arg.substr(speed_prefix.size()),
+                                           speed_limit_kbps)) {
+                std::fprintf(stderr,
+                             "error: --speed-limit needs a rate like 500K or 10M\n");
+                return 2;
+            }
+            speed_set = true;
+            continue;
+        }
+        if (arg.compare(0, profile_prefix.size(), profile_prefix) == 0) {
+            if (!dynacopy::parse_hardware_profile(arg.substr(profile_prefix.size()),
+                                                  profile)) {
+                std::fprintf(stderr,
+                             "error: --profile must be legacy_hdd, balanced_ssd, "
+                             "nvme_beast or custom\n");
+                return 2;
+            }
+            profile_set = true;
             continue;
         }
         const std::string exclude_prefix = "--exclude=";
@@ -343,6 +464,43 @@ int run(const std::vector<std::string>& args) {
         return 2;
     }
 
+    dynacopy::Config config;
+    bool config_loaded = false;
+    if (!no_config) {
+        const std::string path = config_path.empty() ? dynacopy::default_config_path()
+                                                     : config_path;
+        config_loaded = dynacopy::load_config_file(path, config, nullptr);
+    }
+    if (profile_set) {
+        dynacopy::apply_profile(config, profile);
+        config_loaded = true;
+    }
+    if (!threads_set) {
+        threads = config.threads;
+        if (threads == 0) {
+            threads = dynacopy::profile_defaults(config.profile).threads;
+        }
+    }
+    if (!verify_set) {
+        verify = config.verify;
+    }
+    if (!preserve_set) {
+        preserve_times = config.preserve_timestamps;
+    }
+    if (!collision_set) {
+        collision = overwrite ? config.collision : dynacopy::CollisionPolicy::Skip;
+    }
+    if (collision == dynacopy::CollisionPolicy::Ask) {
+        // The CLI never prompts; keep the documented overwrite default.
+        collision = dynacopy::CollisionPolicy::Overwrite;
+    }
+    if (!speed_set) {
+        speed_limit_kbps = config.speed_limit_kbps;
+    }
+    if (!skip_space_set) {
+        skip_space_check = config.skip_space_check;
+    }
+
     dynacopy::CopyOptions options;
     options.threads = threads;
     options.preserve_timestamps = preserve_times;
@@ -357,6 +515,35 @@ int run(const std::vector<std::string>& args) {
     options.dry_run = dry_run;
     options.excludes = excludes;
     options.includes = includes;
+    options.collision = collision;
+    options.speed_limit_kbps = speed_limit_kbps;
+    options.skip_space_check = skip_space_check;
+    if (config_loaded || profile_set) {
+        const dynacopy::ProfileDefaults defaults =
+            dynacopy::profile_defaults(config.profile);
+        if (defaults.buffer_size != 0) {
+            options.buffer_size = defaults.buffer_size;
+        }
+        if (defaults.buffer_count != 0) {
+            options.buffer_count = defaults.buffer_count;
+        }
+    }
+
+    if (save_config) {
+        config.profile = profile_set ? profile : config.profile;
+        config.threads = threads;
+        config.verify = verify;
+        config.preserve_timestamps = preserve_times;
+        config.collision = collision;
+        config.speed_limit_kbps = speed_limit_kbps;
+        config.skip_space_check = skip_space_check;
+        const std::string path = config_path.empty() ? dynacopy::default_config_path()
+                                                     : config_path;
+        if (!dynacopy::save_config_file(path, config)) {
+            std::fprintf(stderr, "warning: could not save configuration to %s\n",
+                         path.c_str());
+        }
+    }
 
     dynacopy::CopyCoordinator coordinator(options);
     dynacopy::CopyStats stats;
