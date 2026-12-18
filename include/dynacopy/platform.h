@@ -173,6 +173,23 @@ bool get_file_info_follow(const std::string& path, DirEntry& out, Error& err);
 bool path_exists(const std::string& path);
 bool is_directory(const std::string& path);
 
+// --- Volume space ----------------------------------------------------------
+
+struct DiskSpaceInfo {
+    std::uint64_t total_bytes = 0;
+    std::uint64_t free_bytes = 0;
+    /// Space available to the calling user (quota-aware where the OS reports
+    /// it). This is the value the pre-copy check compares against.
+    std::uint64_t available_bytes = 0;
+};
+
+/// Reports free space for the volume that holds @p path. The path does not
+/// have to exist: the nearest existing ancestor is used.
+bool get_disk_space(const std::string& path, DiskSpaceInfo& out, Error& err);
+
+/// Convenience wrapper: available bytes, or 0 when the query fails.
+std::uint64_t get_available_disk_space(const std::string& path);
+
 // --- Symbolic links --------------------------------------------------------
 
 /// Reads the raw target of a symbolic link (POSIX readlink / Win32 reparse).

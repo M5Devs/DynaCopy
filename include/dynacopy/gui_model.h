@@ -8,6 +8,7 @@
 #define DYNACOPY_GUI_MODEL_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "dynacopy/config.h"
 #include "dynacopy/coordinator.h"
 
 namespace dynacopy {
@@ -76,6 +78,62 @@ struct GuiSettings {
     bool intercept_paste = false;
     /// Multi-selection source list; file-manager batch launches populate this.
     std::vector<std::string> sources;
+
+    // --- M7 ---------------------------------------------------------------
+
+    HardwareProfile profile = HardwareProfile::BalancedSSD;
+    /// Ask shows the File Exists dialog; CLI-style values run unattended.
+    CollisionPolicy collision = CollisionPolicy::Overwrite;
+    /// KiB/s; 0 = unlimited.
+    std::uint64_t speed_limit_kbps = 0;
+    bool skip_space_check = false;
+    /// Default OS integration + paste agent toggle (dashboard).
+    bool integration_enabled = false;
+    /// 0 = detect the destination volume; non-zero overrides it.
+    std::uint64_t available_bytes_override = 0;
+};
+
+/// Copies the persisted subset of @p settings into a Config.
+Config gui_settings_to_config(const GuiSettings& settings);
+
+/// Applies persisted defaults onto @p settings, leaving launch-provided
+/// sources/destination/mode untouched.
+void apply_config_to_gui_settings(const Config& config, GuiSettings& settings);
+
+/// One row of the editable transfer queue.
+struct QueuedItem {
+    std::string source;
+    bool skipped = false;  ///< Removed/skipped by the user before it started.
+    bool started = false;  ///< Handed to a copy batch.
+};
+
+/// Thread-safe transfer queue. The GUI thread mutates it; the copy thread
+/// consults it through CopyOptions::source_gate.
+class TransferQueue {
+public:
+    void set_sources(const std::vector<std::string>& sources);
+    /// Adds @p source unless empty or already queued. Returns true if added.
+    bool add(const std::string& source);
+    /// Removes a not-yet-started item. Returns false for started/missing rows.
+    bool remove_at(std::size_t index);
+    /// Marks a not-yet-started item skipped.
+    bool skip_at(std::size_t index);
+    void clear();
+
+    std::vector<QueuedItem> items() const;
+    std::size_t size() const;
+    std::vector<std::string> pending_sources() const;
+    std::size_t pending_count() const;
+    bool has_pending() const;
+    /// True when @p source is queued and not skipped (the copy gate).
+    bool copyable(const std::string& source) const;
+
+    void mark_started(const std::vector<std::string>& sources);
+    void reset_started();
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<QueuedItem> items_;
 };
 
 /// Parsed command line for `dynacopy-gui`. The parser is headless and covered
@@ -165,6 +223,19 @@ private:
 /// worker internals are intended to be called from the GUI thread.
 class GuiController {
 public:
+    /// A collision waiting for the user. Read under the controller's lock and
+    /// answer with answer_collision().
+    struct CollisionPrompt {
+        bool active = false;
+        CollisionInfo info;
+    };
+
+    /// An insufficient-disk-space warning waiting for the user.
+    struct DiskSpacePrompt {
+        bool active = false;
+        DiskSpaceCheck info;
+    };
+
     GuiController();
     ~GuiController();
 
@@ -184,9 +255,38 @@ public:
     void cancel();
     bool running() const;
 
+    // --- M7: live queue ---------------------------------------------------
+
+    TransferQueue& queue() { return queue_; }
+    const TransferQueue& queue() const { return queue_; }
+    bool enqueue(const std::string& source);
+    bool enqueue(const std::vector<std::string>& sources);
+    bool remove_queued(std::size_t index);
+    bool skip_queued(std::size_t index);
+    void clear_queue();
+
+    // --- M7: live speed limit ---------------------------------------------
+
+    void set_speed_limit_kbps(std::uint64_t kbps);
+    std::uint64_t speed_limit_kbps() const;
+
+    // --- M7: interactive prompts -----------------------------------------
+
+    CollisionPrompt collision_prompt() const;
+    DiskSpacePrompt disk_space_prompt() const;
+    void answer_collision(CollisionDecision decision, bool apply_to_all = false);
+    void answer_disk_space(bool proceed);
+
+    /// Resolver used by the active transfer (nullptr before the first start).
+    std::shared_ptr<CollisionResolver> collision_resolver() const {
+        return collision_;
+    }
+
 private:
     void join_worker();
     void drain_events();
+    CollisionAnswer wait_for_collision_answer(const CollisionInfo& info);
+    bool wait_for_disk_space_answer(const DiskSpaceCheck& info);
 
     TransferViewModel view_;
     std::unique_ptr<CopyCoordinator> coordinator_;
@@ -197,6 +297,20 @@ private:
     std::atomic<bool> worker_done_{false};
     std::mutex event_mutex_;
     std::vector<CopyEvent> pending_events_;
+
+    TransferQueue queue_;
+    std::shared_ptr<CollisionResolver> collision_;
+
+    mutable std::mutex prompt_mutex_;
+    std::condition_variable prompt_cv_;
+    CollisionPrompt collision_prompt_;
+    CollisionAnswer collision_answer_;
+    bool collision_answer_ready_ = false;
+    DiskSpacePrompt disk_space_prompt_;
+    bool disk_space_answer_ = false;
+    bool disk_space_answer_ready_ = false;
+    std::atomic<bool> prompt_cancel_{false};
+    bool batch_mode_ = false;
 };
 
 }  // namespace dynacopy

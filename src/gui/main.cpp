@@ -4,13 +4,20 @@
 #include "dynacopy/dynacopy.h"
 #include "dynacopy/gui_model.h"
 #include "folder_picker.h"
+#include "integration_agent.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
+
+#if defined(DYNACOPY_GUI_HAS_INTEGRATION)
+#include "dynacopy/integration.h"
+#endif
 
 #if !defined(SDL_MAIN_HANDLED)
 #define SDL_MAIN_HANDLED
@@ -106,6 +113,49 @@ const char* log_label(dynacopy::LogLevel level) {
     return "INFO";
 }
 
+const char* profile_description(dynacopy::HardwareProfile profile) {
+    switch (profile) {
+        case dynacopy::HardwareProfile::LegacyHDD:
+            return "2 threads and a conservative buffer queue for old mechanical drives.";
+        case dynacopy::HardwareProfile::BalancedSSD:
+            return "6 threads: a good default for SATA and mainstream NVMe drives.";
+        case dynacopy::HardwareProfile::NVMeBeast:
+            return "16 threads and deep queues for PCIe 4/5 NVMe arrays.";
+        case dynacopy::HardwareProfile::Custom:
+            return "Use the thread count below without a profile preset.";
+    }
+    return "";
+}
+
+std::string format_rate(std::uint64_t kbps) {
+    if (kbps == 0) {
+        return "Unlimited";
+    }
+    if (kbps >= 1024) {
+        char buffer[48];
+        std::snprintf(buffer, sizeof(buffer), "%.1f MiB/s",
+                      static_cast<double>(kbps) / 1024.0);
+        return buffer;
+    }
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%llu KiB/s",
+                  static_cast<unsigned long long>(kbps));
+    return buffer;
+}
+
+std::string format_mtime(std::int64_t seconds) {
+    std::time_t value = static_cast<std::time_t>(seconds);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &value);
+#else
+    localtime_r(&value, &local);
+#endif
+    char buffer[32];
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
+    return buffer;
+}
+
 class GuiApp {
 public:
     ~GuiApp() { shutdown(); }
@@ -149,9 +199,24 @@ public:
             controller_.view_model().settings().destination = destination;
             set_buffer(destination_buffer_, kPathBuffer, destination);
         }
-        controller_.view_model().settings().mode = launch.mode;
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+        settings.mode = launch.mode;
         auto_start_ = launch.auto_start;
         focus_destination_ = !sources.empty() && destination.empty();
+
+        dynacopy::Config config;
+        if (dynacopy::load_default_config(config)) {
+            dynacopy::apply_config_to_gui_settings(config, settings);
+        }
+        app_dir_ = dynacopy::pal::path_parent(argv[0]);
+        if (app_dir_ == "." || app_dir_ == "/") {
+            app_dir_.clear();
+        }
+        dashboard_mode_ = sources.empty() && destination.empty();
+        compact_ = launch.auto_start && !sources.empty() && !destination.empty();
+        show_setup_ = !compact_;
+        speed_slider_kbps_ =
+            static_cast<int>(std::min<std::uint64_t>(settings.speed_limit_kbps, 1u << 20));
 
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
             std::fprintf(stderr, "dynacopy-gui: SDL_Init failed: %s\n", SDL_GetError());
@@ -210,6 +275,7 @@ public:
         }
         auto_start_ = false;
         if (controller_.view_model().can_start()) {
+            dashboard_mode_ = false;
             controller_.start();
         } else {
             controller_.view_model().add_log(
@@ -301,6 +367,8 @@ private:
     }
 
     void shutdown() {
+        save_defaults();
+        agent_.stop();
         controller_.cancel();
         if (imgui_gl_ready_) {
             ImGui_ImplOpenGL2_Shutdown();
@@ -333,6 +401,14 @@ private:
             return;
         }
         pending_drop_ = false;
+        if (controller_.running()) {
+            if (controller_.enqueue(pending_drop_path_)) {
+                controller_.view_model().add_log(
+                    dynacopy::LogLevel::Info,
+                    "Queued during transfer: " + pending_drop_path_);
+            }
+            return;
+        }
         bool to_source = true;
         if (destination_zone_.valid) {
             const bool in_destination =
@@ -376,7 +452,6 @@ private:
                          ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
         dynacopy::TransferViewModel& view = controller_.view_model();
-        const bool active = view.is_active();
 
         ImGui::TextColored(ImVec4(0.36f, 0.78f, 0.98f, 1.0f), "DynaCopy");
         ImGui::SameLine();
@@ -391,16 +466,406 @@ private:
             dark_theme_ = !dark_theme_;
             apply_theme(dark_theme_);
         }
+        if (!dashboard_mode_ && !view.is_active()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Dashboard")) {
+                dashboard_mode_ = true;
+            }
+        }
         ImGui::Separator();
 
-        draw_path_cards(active);
-        draw_options(active);
-        draw_controls(active);
-        draw_dashboard();
-        draw_logs();
+        if (dashboard_mode_ && !view.is_active()) {
+            draw_control_center();
+        } else {
+            draw_transfer_view();
+        }
+        draw_prompts();
         apply_pending_drop();
 
         ImGui::End();
+    }
+
+    void draw_transfer_view() {
+        dynacopy::TransferViewModel& view = controller_.view_model();
+        const bool active = view.is_active();
+        if (!compact_ || show_setup_) {
+            draw_path_cards(active);
+            draw_options(active);
+        }
+        if (compact_) {
+            ImGui::Checkbox("Show setup", &show_setup_);
+        }
+        draw_controls(active);
+        draw_speed_limiter();
+        draw_queue_panel();
+        draw_dashboard();
+        draw_logs();
+    }
+
+    void draw_control_center() {
+        dynacopy::TransferViewModel& view = controller_.view_model();
+        ImGui::TextColored(ImVec4(0.36f, 0.78f, 0.98f, 1.0f), "Control Center");
+        ImGui::TextDisabled(
+            "Set DynaCopy up once; file-manager menus, the paste agent and defaults "
+            "are remembered in dynacopy.ini.");
+        ImGui::Separator();
+
+        if (ImGui::BeginTabBar("##dashboard_tabs")) {
+            if (ImGui::BeginTabItem("Control Center")) {
+                draw_integration_card();
+                draw_profile_card();
+                draw_preferences_card();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Manual Copy")) {
+                draw_path_cards(false);
+                draw_options(false);
+                ImGui::BeginDisabled(!view.can_start());
+                if (ImGui::Button("Start copy", ImVec2(160, 34))) {
+                    if (controller_.start()) {
+                        dashboard_mode_ = false;
+                        compact_ = false;
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+    }
+
+    void draw_integration_card() {
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+        ImGui::BeginChild("integration_card", ImVec2(0, 132), true);
+        ImGui::TextUnformatted("Default OS integration & paste agent");
+        bool enabled = settings.integration_enabled;
+        if (ImGui::Checkbox("Enable DynaCopy Default OS Integration & Paste Agent",
+                            &enabled)) {
+            settings.integration_enabled = enabled;
+            apply_integration(enabled);
+            save_defaults();
+        }
+        ImGui::TextWrapped("%s",
+                           integration_status_text_.empty()
+                               ? "Adds file-manager menus and starts the clipboard watcher."
+                               : integration_status_text_.c_str());
+        ImGui::TextDisabled("Agent: %s", agent_.running() ? "running" : "stopped");
+        ImGui::EndChild();
+    }
+
+    void draw_profile_card() {
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+        ImGui::BeginChild("profile_card", ImVec2(0, 168), true);
+        ImGui::TextUnformatted("Hardware profile");
+        const char* labels[] = {
+            dynacopy::profile_label(dynacopy::HardwareProfile::LegacyHDD),
+            dynacopy::profile_label(dynacopy::HardwareProfile::BalancedSSD),
+            dynacopy::profile_label(dynacopy::HardwareProfile::NVMeBeast),
+            dynacopy::profile_label(dynacopy::HardwareProfile::Custom)};
+        int profile = static_cast<int>(settings.profile);
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::Combo("##profile", &profile, labels, 4)) {
+            settings.profile = static_cast<dynacopy::HardwareProfile>(profile);
+            dynacopy::Config config = dynacopy::gui_settings_to_config(settings);
+            dynacopy::apply_profile(config, settings.profile);
+            dynacopy::apply_config_to_gui_settings(config, settings);
+            save_defaults();
+        }
+        ImGui::TextDisabled("%s", profile_description(settings.profile));
+
+        int threads = static_cast<int>(settings.threads);
+        ImGui::SetNextItemWidth(180.0f);
+        if (ImGui::SliderInt("Threads##profile", &threads, 0, 64,
+                             threads == 0 ? "auto" : "%d")) {
+            settings.threads = static_cast<unsigned>(threads);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save as default")) {
+            save_defaults();
+            controller_.view_model().add_log(
+                dynacopy::LogLevel::Success,
+                "Defaults saved to " + dynacopy::default_config_path());
+        }
+        ImGui::EndChild();
+    }
+
+    void draw_preferences_card() {
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+        ImGui::BeginChild("prefs_card", ImVec2(0, 200), true);
+        ImGui::TextUnformatted("Default transfer preferences");
+        ImGui::Checkbox("Verify (xxHash64)", &settings.verify);
+        ImGui::SameLine();
+        ImGui::Checkbox("Preserve timestamps", &settings.preserve_times);
+        ImGui::SameLine();
+        ImGui::Checkbox("Skip disk-space check", &settings.skip_space_check);
+
+        const char* collisions[] = {"Ask", "Overwrite", "Overwrite if newer",
+                                    "Skip", "Rename", "Cancel"};
+        int collision = static_cast<int>(settings.collision);
+        ImGui::SetNextItemWidth(240.0f);
+        if (ImGui::Combo("On conflict", &collision, collisions, 6)) {
+            settings.collision = static_cast<dynacopy::CollisionPolicy>(collision);
+            settings.no_overwrite =
+                settings.collision == dynacopy::CollisionPolicy::Skip;
+            save_defaults();
+        }
+        draw_speed_limiter();
+        ImGui::EndChild();
+    }
+
+    void draw_speed_limiter() {
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+        ImGui::TextUnformatted("Speed limiter");
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.36f, 0.78f, 0.98f, 1.0f), "%s",
+                           format_rate(settings.speed_limit_kbps).c_str());
+        int kbps = speed_slider_kbps_;
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderInt("##speed_limit", &kbps, 0, 102400,
+                             kbps == 0 ? "Unlimited" : "%d KiB/s",
+                             ImGuiSliderFlags_Logarithmic)) {
+            speed_slider_kbps_ = kbps;
+            controller_.set_speed_limit_kbps(static_cast<std::uint64_t>(kbps));
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            save_defaults();
+        }
+        const std::uint64_t presets[] = {0, 1024, 5120, 20480, 102400};
+        const char* labels[] = {"Unlimited", "1 MiB/s", "5 MiB/s", "20 MiB/s",
+                                "100 MiB/s"};
+        for (int i = 0; i < 5; ++i) {
+            if (i != 0) {
+                ImGui::SameLine();
+            }
+            if (ImGui::SmallButton(labels[i])) {
+                speed_slider_kbps_ = static_cast<int>(presets[i]);
+                controller_.set_speed_limit_kbps(presets[i]);
+            }
+        }
+        ImGui::TextDisabled("Changes apply live, without restarting the transfer.");
+    }
+
+    void draw_queue_panel() {
+        const std::vector<dynacopy::QueuedItem> items = controller_.queue().items();
+        char header[72];
+        std::snprintf(header, sizeof(header), "Queued Files (%zu pending)",
+                      controller_.queue().pending_count());
+        if (!ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+            return;
+        }
+        int remove_index = -1;
+        int skip_index = -1;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const dynacopy::QueuedItem& item = items[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TextUnformatted(item.source.c_str());
+            ImGui::SameLine();
+            if (item.skipped) {
+                ImGui::TextDisabled("skipped");
+            } else if (item.started) {
+                ImGui::TextDisabled("in progress / done");
+            } else {
+                if (ImGui::SmallButton("Skip")) {
+                    skip_index = static_cast<int>(i);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Remove")) {
+                    remove_index = static_cast<int>(i);
+                }
+            }
+            ImGui::PopID();
+        }
+        if (items.empty()) {
+            ImGui::TextDisabled("Nothing queued.");
+        }
+        if (skip_index >= 0) {
+            controller_.skip_queued(static_cast<std::size_t>(skip_index));
+        }
+        if (remove_index >= 0) {
+            controller_.remove_queued(static_cast<std::size_t>(remove_index));
+        }
+        ImGui::SetNextItemWidth(-90.0f);
+        if (ImGui::InputTextWithHint("##queue_add", "Append a path...",
+                                     queue_add_buffer_, kPathBuffer,
+                                     ImGuiInputTextFlags_EnterReturnsTrue) &&
+            queue_add_buffer_[0] != '\0' && controller_.enqueue(queue_add_buffer_)) {
+            queue_add_buffer_[0] = '\0';
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Add") && queue_add_buffer_[0] != '\0' &&
+            controller_.enqueue(queue_add_buffer_)) {
+            queue_add_buffer_[0] = '\0';
+        }
+        ImGui::TextDisabled(
+            "Drop files anywhere in this window to append them mid-transfer.");
+    }
+
+    void draw_prompts() {
+        const dynacopy::GuiController::CollisionPrompt prompt =
+            controller_.collision_prompt();
+        if (prompt.active && !collision_popup_open_) {
+            ImGui::OpenPopup("File Exists");
+            collision_popup_open_ = true;
+            collision_info_ = prompt.info;
+            collision_apply_all_ = false;
+        } else if (!prompt.active) {
+            collision_popup_open_ = false;
+        }
+        if (ImGui::BeginPopupModal("File Exists", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("A file with the same name already exists.");
+            ImGui::Separator();
+            ImGui::Text("Source: %s", collision_info_.source.c_str());
+            ImGui::Text("        %s   %s",
+                        dynacopy::TransferViewModel::format_bytes(
+                            collision_info_.source_size)
+                            .c_str(),
+                        format_mtime(collision_info_.source_mtime_sec).c_str());
+            ImGui::Spacing();
+            ImGui::Text("Destination: %s", collision_info_.destination.c_str());
+            ImGui::Text("             %s   %s",
+                        dynacopy::TransferViewModel::format_bytes(
+                            collision_info_.destination_size)
+                            .c_str(),
+                        format_mtime(collision_info_.destination_mtime_sec).c_str());
+            ImGui::Spacing();
+            ImGui::Checkbox("Apply to all remaining conflicts",
+                            &collision_apply_all_);
+            const bool apply_all = collision_apply_all_;
+            if (ImGui::Button("Overwrite", ImVec2(120, 30))) {
+                controller_.answer_collision(dynacopy::CollisionDecision::Overwrite,
+                                             apply_all);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Overwrite if Newer", ImVec2(150, 30))) {
+                controller_.answer_collision(
+                    dynacopy::CollisionDecision::OverwriteIfNewer, apply_all);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Skip", ImVec2(90, 30))) {
+                controller_.answer_collision(dynacopy::CollisionDecision::Skip,
+                                             apply_all);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rename", ImVec2(90, 30))) {
+                controller_.answer_collision(dynacopy::CollisionDecision::Rename,
+                                             apply_all);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(90, 30))) {
+                controller_.answer_collision(dynacopy::CollisionDecision::Cancel,
+                                             apply_all);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        const dynacopy::GuiController::DiskSpacePrompt space =
+            controller_.disk_space_prompt();
+        if (space.active && !disk_popup_open_) {
+            ImGui::OpenPopup("Insufficient Disk Space");
+            disk_popup_open_ = true;
+            disk_info_ = space.info;
+            disk_recheck_available_ = space.info.available_bytes;
+        } else if (!space.active) {
+            disk_popup_open_ = false;
+        }
+        if (ImGui::BeginPopupModal("Insufficient Disk Space", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted(
+                "The destination does not have enough free space for this transfer.");
+            ImGui::Separator();
+            ImGui::Text("Required:  %s",
+                        dynacopy::TransferViewModel::format_bytes(
+                            disk_info_.required_bytes)
+                            .c_str());
+            ImGui::Text("Available: %s",
+                        dynacopy::TransferViewModel::format_bytes(
+                            disk_recheck_available_)
+                            .c_str());
+            if (disk_recheck_available_ < disk_info_.required_bytes) {
+                ImGui::TextColored(
+                    ImVec4(0.95f, 0.55f, 0.35f, 1.0f), "Short by %s",
+                    dynacopy::TransferViewModel::format_bytes(
+                        disk_info_.required_bytes - disk_recheck_available_)
+                        .c_str());
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Continue Anyway", ImVec2(150, 30))) {
+                controller_.answer_disk_space(true);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Recheck", ImVec2(100, 30))) {
+                disk_recheck_available_ = dynacopy::pal::get_available_disk_space(
+                    controller_.view_model().settings().destination);
+                if (disk_recheck_available_ >= disk_info_.required_bytes) {
+                    controller_.answer_disk_space(true);
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100, 30))) {
+                controller_.answer_disk_space(false);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+    }
+
+    void save_defaults() {
+        const dynacopy::Config config = dynacopy::gui_settings_to_config(
+            controller_.view_model().settings());
+        const std::string path = dynacopy::default_config_path();
+        if (!dynacopy::save_config_file(path, config)) {
+            controller_.view_model().add_log(
+                dynacopy::LogLevel::Warning, "Could not save defaults to " + path);
+        }
+    }
+
+    void apply_integration(bool enable) {
+        dynacopy::GuiSettings& settings = controller_.view_model().settings();
+#if defined(DYNACOPY_GUI_HAS_INTEGRATION)
+        dynacopy::integration::Environment environment =
+            dynacopy::integration::default_environment();
+        environment.app_dir = app_dir_;
+        dynacopy::integration::Options options;
+        options.intercept_paste = true;
+        const dynacopy::integration::Result result =
+            enable ? dynacopy::integration::install(environment, options)
+                   : dynacopy::integration::uninstall(environment, options);
+        for (const std::string& message : result.messages) {
+            controller_.view_model().add_log(dynacopy::LogLevel::Info, message);
+        }
+        for (const std::string& error : result.errors) {
+            controller_.view_model().add_log(dynacopy::LogLevel::Error, error);
+        }
+        settings.intercept_paste = enable;
+        if (enable) {
+            std::string error;
+            if (!agent_.start(app_dir_, error)) {
+                controller_.view_model().add_log(dynacopy::LogLevel::Warning,
+                                                 error);
+                integration_status_text_ =
+                    "Integration installed, but the paste agent did not start.";
+            } else {
+                integration_status_text_ =
+                    "Integration enabled; the paste agent is running.";
+            }
+        } else {
+            agent_.stop();
+            integration_status_text_ = "Integration disabled.";
+        }
+#else
+        (void)enable;
+        settings.intercept_paste = enable;
+        integration_status_text_ =
+            "Integration tools were not built (DYNACOPY_BUILD_INTEGRATION=OFF).";
+#endif
     }
 
     void draw_path_cards(bool active) {
@@ -562,7 +1027,9 @@ private:
 
         ImGui::BeginDisabled(active || !view.can_start());
         if (ImGui::Button("Start", ImVec2(110, 34))) {
-            controller_.start();
+            if (controller_.start()) {
+                dashboard_mode_ = false;
+            }
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -748,6 +1215,20 @@ private:
     bool imgui_context_ = false;
 
     dynacopy::GuiController controller_;
+    dynacopy::gui::IntegrationAgent agent_;
+    std::string app_dir_;
+    std::string integration_status_text_;
+    bool dashboard_mode_ = false;
+    bool compact_ = false;
+    bool show_setup_ = true;
+    int speed_slider_kbps_ = 0;
+    char queue_add_buffer_[kPathBuffer] = {0};
+    bool collision_popup_open_ = false;
+    bool collision_apply_all_ = false;
+    dynacopy::CollisionInfo collision_info_;
+    bool disk_popup_open_ = false;
+    dynacopy::DiskSpaceCheck disk_info_;
+    std::uint64_t disk_recheck_available_ = 0;
     char source_list_buffer_[kSourceBuffer] = {0};
     char destination_buffer_[kPathBuffer] = {0};
     char exclude_buffer_[kPatternBuffer] = {0};
@@ -776,6 +1257,7 @@ int main(int argc, char** argv) {
                 "  --src <path...>               One or more source paths\n"
                 "  --dst <directory>              Destination directory\n"
                 "  (legacy: dynacopy-gui <source> <destination>)\n"
+                "Without --src/--dst the Control Center dashboard opens.\n"
                 "Interactive SDL2 + Dear ImGui front end for DynaCopy.\n");
             return 0;
         }
